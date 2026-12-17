@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tessera",
+  "version": "1.0.0",
+  "identifier": "storage.tessera.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../ui run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "python3 ../scripts/fetch-ffmpeg.py && npm --prefix ../ui run build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Tessera",
+        "width": 1120,
+        "height": 760,
+        "minWidth": 880,
+        "minHeight": 600,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' http: asset: data: blob:; media-src 'self' http: blob: data:; connect-src 'self' ipc: http://ipc.localhost http:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": ["binaries/tessera-ffmpeg*"],
+    "linux": {
+      "deb": {
+        "depends": ["gstreamer1.0-plugins-good", "gstreamer1.0-libav"],
+        "postInstallScript": "scripts/ensure-ffmpeg-exec.sh"
+      },
+      "rpm": {
+        "postInstallScript": "scripts/ensure-ffmpeg-exec.sh"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "26.0",
+      "entitlements": "entitlements.plist"
+    }
+  }
+}

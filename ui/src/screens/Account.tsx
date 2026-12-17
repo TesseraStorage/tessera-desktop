@@ -1,0 +1,139 @@
+import { Info } from "lucide-react";
+import { invoke } from "../api";
+import { ExplainRow } from "../components/Explain";
+import { formatBytes, formatDaysLeft, formatDaysLeftNote, formatUsd } from "../format";
+import type { Account } from "../types";
+import { accountStatus, plainGateBanner } from "../words";
+
+function mentionsGoodStanding(text: string): boolean {
+  return text.toLowerCase().includes("good standing");
+}
+
+/** Dollars from a balance such as "$99.16" or "$0.00". Missing text is not above zero. */
+export function balanceAboveZero(display: string): boolean {
+  const amount = Number(display.replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(amount) && amount > 0;
+}
+
+/** The server can call a $0, blocked account "in good standing". Show that note only when it is true. */
+export function showGoodStandingNote(account: Account): boolean {
+  const text = account.standing?.trim() ?? "";
+  return (
+    mentionsGoodStanding(text) &&
+    account.gate.can_upload &&
+    !account.gate.top_up_required &&
+    balanceAboveZero(account.balance_display)
+  );
+}
+
+export function uploadStatus(canUpload: boolean): string {
+  return canUpload ? "Allowed" : "Paused, top up to continue";
+}
+
+export function downloadStatus(account: Account): string {
+  if (!account.gate.can_download) return "Paused, top up to continue";
+  if (!account.gate.can_upload && account.gate.top_up_required) return "One download left";
+  return "Allowed";
+}
+
+export function timeLeftValue(balance: string, days: number | null | undefined): string {
+  if (!balanceAboveZero(balance)) return "None";
+  return formatDaysLeft(days);
+}
+
+function bytes(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
+  return formatBytes(value);
+}
+
+export function AccountScreen({
+  account,
+  version,
+  updates,
+  onRefresh,
+  onCheckUpdates,
+}: {
+  account: Account;
+  version: string;
+  updates: boolean;
+  onRefresh: () => void;
+  onCheckUpdates: () => void;
+}) {
+  const daily = formatUsd(account.storage_daily_usd);
+  const broke = !balanceAboveZero(account.balance_display);
+  const banner = plainGateBanner(account.gate.summary, account.gate.can_upload, account.gate.can_download);
+  return (
+    <div className="content account">
+      <h1>Account</h1>
+      {account.standing && !mentionsGoodStanding(account.standing) && (
+        <div className="banner" role="status"><p>{account.standing}</p></div>
+      )}
+      {banner && (
+        <div className="banner" role="status">
+          <p>{banner}</p>
+        </div>
+      )}
+      <div className="stat-grid">
+        <section>
+          <p className="stat-label">Balance</p>
+          <strong>{account.balance_display}</strong>
+        </section>
+        <section>
+          <p className="stat-label">Daily storage cost</p>
+          <strong>{daily}</strong>
+        </section>
+        <section>
+          <p className="stat-label">Time left</p>
+          <strong className="stat-value">{timeLeftValue(account.balance_display, account.days_left)}</strong>
+          <span>{broke ? "Top up to keep your files" : formatDaysLeftNote(account.days_left)}</span>
+        </section>
+      </div>
+      <h2>Storage</h2>
+      <dl>
+        <ExplainRow label="Your files" button="About your files" text="The total size of your files.">
+          {bytes(account.raw_bytes)}
+        </ExplainRow>
+        <ExplainRow
+          label="Stored"
+          button="About stored"
+          text="The size you pay for. Files are counted in whole 40 MB blocks, and the daily charge uses this size."
+        >
+          {bytes(account.stored_bytes)}
+        </ExplainRow>
+        <ExplainRow
+          label="On the network"
+          button="About the network"
+          text="Everything held across storage providers, including the copies that protect your files. This is about three times Stored, and the storage rate already covers it."
+        >
+          {bytes(account.network_bytes)}
+        </ExplainRow>
+        {account.gate.can_upload && (
+          <>
+            <dt>Status</dt>
+            <dd>{accountStatus(account.status, true)}</dd>
+          </>
+        )}
+        <dt>{account.username ? "Username" : "Account ID"}</dt>
+        <dd>{account.username || account.billing_id || "—"}</dd>
+        <dt>Uploads</dt>
+        <dd>{uploadStatus(account.gate.can_upload)}</dd>
+        <dt>Downloads</dt>
+        <dd>{downloadStatus(account)}</dd>
+      </dl>
+      {showGoodStandingNote(account) && (
+        <div className="note" role="note">
+          <Info size={16} aria-hidden="true" />
+          <p>This account is in good standing.</p>
+        </div>
+      )}
+      <div className="actions">
+        <button className="btn primary" onClick={() => invoke("open_dashboard")}>Top up</button>
+        <button className="btn" onClick={() => invoke("open_dashboard")}>Web Dashboard</button>
+        <button className="btn" onClick={onRefresh}>Refresh</button>
+        {updates && <button className="btn" onClick={onCheckUpdates}>Check for updates</button>}
+      </div>
+      {version && <p className="legal">Version {version}</p>}
+      <p className="legal">Top up opens your account page in the browser, where you can add funds.</p>
+    </div>
+  );
+}

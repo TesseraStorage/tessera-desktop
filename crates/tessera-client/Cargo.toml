@@ -1,0 +1,31 @@
+[package]
+name = "tessera-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tessera Desktop storage client on top of the Rust SDK"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+chrono.workspace = true
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+pin-project = "1"
+rand = "0.8"
+serde_json.workspace = true
+tessera-billing.workspace = true
+tessera-model.workspace = true
+tessera_storage = { path = "../../third_party/tessera-sdk" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+axum = "0.7"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }

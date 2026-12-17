@@ -1,0 +1,29 @@
+[package]
+name = "tessera-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "File catalog, transfer engine, and video streaming for Tessera Desktop"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.7"
+bytes = "1"
+futures-util = "0.3"
+chrono.workspace = true
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tempfile = "3"

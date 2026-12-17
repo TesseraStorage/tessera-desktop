@@ -1,0 +1,14 @@
+/target
+/src-tauri/target
+/src-tauri/binaries/*
+!/src-tauri/binaries/.gitkeep
+/ui/node_modules
+/ui/dist
+/ui/public/*.mp4
+/ui/test-results
+/ui/playwright-report
+.DS_Store
+*.log
+__pycache__/
+.env
+tessera-signup-secret.txt

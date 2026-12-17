@@ -1,0 +1,26 @@
+[package]
+name = "tessera-billing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tessera billing API client, matching tessera-cli's /api/v1 calls"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+blake2 = "0.10"
+digest = "0.10"
+ed25519-dalek = "2"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tessera-model.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

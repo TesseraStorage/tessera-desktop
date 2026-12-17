@@ -1,0 +1,79 @@
+import { useState } from "react";
+import { invoke } from "../api";
+import { Choice } from "../components/Choice";
+import { shown } from "../plain";
+import type { Settings } from "../types";
+
+export function SettingsScreen({ settings, onChange }: { settings: Settings; onChange: (next: Settings) => void }) {
+  const [note, setNote] = useState<string | null>(null);
+  return (
+    <div className="content account form-stack">
+      <h1>Settings</h1>
+      <label htmlFor="theme">Appearance</label>
+      <Choice
+        id="theme"
+        label="Appearance"
+        value={settings.theme}
+        options={[
+          { value: "system", label: "System" },
+          { value: "light", label: "Light" },
+          { value: "dark", label: "Dark" },
+        ]}
+        onChange={(theme) => onChange({ ...settings, theme: theme as Settings["theme"] })}
+      />
+      <label htmlFor="thumbs">Thumbnails</label>
+      <Choice
+        id="thumbs"
+        label="Thumbnails"
+        value={settings.thumbnails}
+        options={[
+          { value: "remote", label: "Save on Tessera and sync to other devices" },
+          { value: "local", label: "Keep only on this device" },
+        ]}
+        onChange={(thumbnails) => onChange({ ...settings, thumbnails: thumbnails as Settings["thumbnails"] })}
+      />
+      <p className="lede">
+        {settings.thumbnails === "local"
+          ? "Thumbnails stay in this app’s cache on this device and are not uploaded."
+          : "Thumbnails are saved with your files and show up on your other devices."}
+      </p>
+      <label htmlFor="parallel">Transfers at once</label>
+      <input
+        id="parallel"
+        type="number"
+        min={1}
+        max={8}
+        value={settings.parallel ?? 3}
+        onChange={(e) => onChange({ ...settings, parallel: Math.min(8, Math.max(1, Number(e.target.value) || 1)) })}
+      />
+      <p className="lede">Uploads and downloads share one queue. This is how many of them run together.</p>
+      <h2>Shortcuts</h2>
+      <p className="shortcuts">
+        <span><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd> search</span>
+        <span><kbd>Ctrl</kbd> <kbd>1</kbd> list</span>
+        <span><kbd>Ctrl</kbd> <kbd>2</kbd> grid</span>
+        <span><kbd>Delete</kbd> move to trash</span>
+        <span><kbd>I</kbd> details</span>
+        <span><kbd>Esc</kbd> close what is open</span>
+        <span><kbd>Ctrl</kbd> <kbd>,</kbd> settings</span>
+        <span><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> new folder</span>
+      </p>
+      <h2>Save a problem report</h2>
+      <p className="lede help">
+        A note of recent transfer problems. It does not include your sign-in or your files.
+      </p>
+      <button
+        type="button"
+        className="btn"
+        onClick={() => {
+          void invoke<string>("save_diagnostics")
+            .then((message) => setNote(message || null))
+            .catch((err: unknown) => setNote(shown(err)));
+        }}
+      >
+        Save a problem report
+      </button>
+      {note ? <p className="lede">{note}</p> : null}
+    </div>
+  );
+}

@@ -1,0 +1,961 @@
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
+import { ChevronDown, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
+import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
+import { Overlay } from "../components/Overlay";
+import { holdWindowFullscreen } from "../fullscreen";
+import { listFolders } from "../folders";
+import { activityLabel, mergeBack, moveResult, plainNotice, trashResult, withoutPaths, type BulkReport } from "../bulk";
+import { AnchoredMenu } from "../components/AnchoredMenu";
+import { Choice } from "../components/Choice";
+import { Tip } from "../components/Tip";
+import { shortPlace } from "../place";
+import { Crumbs } from "../components/Crumbs";
+import { Lockup } from "../components/Lockup";
+import { Queue } from "../components/Queue";
+import { Viewer } from "../components/Viewer";
+import { acceptFileDrop, dropClientPoint, dropPlatform, readDropFolder, uploadFolderForDrop, type RecentDrop } from "../drop";
+import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
+import { UPLOADS_PAUSED, plainGateBanner } from "../words";
+import { shown } from "../plain";
+import type { Account, Entry, Job, Settings, Version } from "../types";
+
+function detailsShown(settings: Settings): boolean {
+  return settings.details !== false;
+}
+
+const INTERNAL_DRAG = "application/x-tessera-paths";
+
+export function FilesScreen({ account, settings, onSettings, onNotice, onAccountRefresh }: {
+  account: Account | null;
+  settings: Settings;
+  onSettings: (next: Settings) => void;
+  onNotice: (message: string) => void;
+  onAccountRefresh: () => Promise<Account | null>;
+}) {
+  const [prefix, setPrefix] = useState("");
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState("name");
+  const [view, setView] = useState<"grid" | "list">("grid");
+  const [entries, setEntries] = useState<Entry[] | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [viewer, setViewer] = useState<number | null>(null);
+  const [dropping, setDropping] = useState(false);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
+  const [destPath, setDestPath] = useState("");
+  const [moveFolders, setMoveFolders] = useState<string[]>([]);
+  const anchor = useRef<string | null>(null);
+  const recentDrop = useRef<RecentDrop | null>(null);
+  const prefixRef = useRef(prefix);
+  prefixRef.current = prefix;
+  const uploadRef = useRef<(paths: string[], dest?: string) => void>(() => undefined);
+  const internalDrag = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [naming, setNaming] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [menu, setMenu] = useState<{ x: number; y: number; path: string | null } | null>(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const uploadMenuAnchor = useRef<HTMLButtonElement>(null);
+  const [detailsReady, setDetailsReady] = useState(false);
+  const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches);
+  const [activity, setActivity] = useState<{ label: string; done: number; total: number } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const pendingHide = useRef<Set<string>>(new Set());
+  const busy = useRef(false);
+
+  const load = useCallback(async () => {
+    try {
+      const next = await browse(prefix, query, sort);
+      const hidden = pendingHide.current;
+      setEntries(hidden.size ? next.filter((entry) => !hidden.has(entry.path)) : next);
+      setError(null);
+    } catch (err) {
+      setError(shown(err));
+    }
+  }, [prefix, query, sort]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const catchUp = useCallback(async () => {
+    setSyncing(true);
+    try {
+      await invoke("refresh");
+    } catch (err) {
+      setError(shown(err));
+    } finally {
+      setSyncing(false);
+    }
+    await loadRef.current();
+  }, []);
+
+  useEffect(() => {
+    void catchUp();
+  }, [prefix, catchUp]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState === "hidden") return;
+      void catchUp();
+    };
+    const timer = window.setInterval(tick, 45_000);
+    window.addEventListener("focus", tick);
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    if (import.meta.env.VITE_E2E !== "1") {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(({ payload }) => {
+          if (payload) void catchUp();
+        }))
+        .then((stop) => {
+          if (cancelled) stop();
+          else unlisten = stop;
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+      unlisten?.();
+    };
+  }, [catchUp]);
+
+  useEffect(() => {
+    if (import.meta.env.VITE_E2E === "1") return;
+    let stop = false;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ sha256: string; url: string | null }>("thumb-ready", (event) => {
+          const url = event.payload.url;
+          if (!url) return;
+          setThumbs((current) => (current[event.payload.sha256] === url ? current : { ...current, [event.payload.sha256]: url }));
+        }),
+      )
+      .then((fn) => {
+        if (stop) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const items = (entries ?? []).filter((entry) => entry.sha256 && (entry.media === "image" || entry.media === "video_native" || entry.media === "video_remux"));
+    if (items.length === 0) return;
+    let cancel = false;
+    const paint = (hits: Array<{ sha256: string; url: string | null }> | null | undefined) => {
+      if (cancel || !hits) return;
+      setThumbs((current) => {
+        const next = { ...current };
+        for (const hit of hits) {
+          if (hit.url) next[hit.sha256] = hit.url;
+        }
+        return next;
+      });
+    };
+    invoke<Array<{ sha256: string; url: string | null }>>("ensure_thumbs", {
+      items: items.map((entry) => ({
+        sha256: entry.sha256,
+        objectId: entry.object_id,
+        logicalPath: entry.path,
+        localPath: entry.local_path,
+        media: entry.media,
+      })),
+    }).then(paint).catch(() => undefined);
+    return () => { cancel = true; };
+  }, [entries]);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      transfers().then((next) => {
+        setJobs((current) => {
+          const finished = next.filter((job) => job.status === "done" && current.some((prev) => prev.id === job.id && prev.status !== "done"));
+          const failed = next.filter((job) => job.status === "failed" && current.some((prev) => prev.id === job.id && prev.status !== "failed"));
+          if (finished.length) {
+            load();
+            onNotice(finished.length === 1 ? "Transfer finished" : `${finished.length} transfers finished`);
+          }
+          if (failed.length) {
+            onNotice(failed[0].error || "A transfer failed");
+            void onAccountRefresh();
+          }
+          return next;
+        });
+      }).catch(() => undefined);
+    }, 700);
+    return () => window.clearInterval(timer);
+  }, [load, onNotice, onAccountRefresh]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement;
+      if (event.key === "Escape") {
+        const openLayer = document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop");
+        const busy = menu !== null || naming || moving || uploadOpen || viewer !== null || openLayer !== null;
+        const closeDetails = !busy && detailsShown(settings) && selected.length === 1;
+        if (busy || closeDetails) {
+          event.preventDefault();
+          void holdWindowFullscreen();
+        }
+        setMenu(null);
+        setNaming(false);
+        setMoving(false);
+        setUploadOpen(false);
+        if (closeDetails) setDetails(false);
+        return;
+      }
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
+      if (viewer !== null) return;
+      if (event.key === "/" || ((event.metaKey || event.ctrlKey) && (event.key === "f" || event.key === "k"))) {
+        event.preventDefault();
+        document.getElementById("search")?.focus();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "a" && entries) {
+        event.preventDefault();
+        setSelected(entries.map((entry) => entry.path));
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        if (selected.length) trash(selected);
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "1") setView("list");
+      if ((event.metaKey || event.ctrlKey) && event.key === "2") setView("grid");
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        setNaming(true);
+      }
+      if ((event.key === "Enter" || event.code === "Enter") && selectedEntry) {
+        event.preventDefault();
+        openEntry(selectedEntry);
+      }
+      if (event.key.toLowerCase() === "i" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        setDetails(!detailsShown(settings));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  async function upload(paths: string[], dest = prefix) {
+    const latest = (await onAccountRefresh()) ?? account;
+    if (latest && !latest.gate.can_upload) {
+      onNotice(latest.gate.uploads_line || latest.gate.summary);
+      return;
+    }
+    try {
+      await invoke("upload_paths", { paths, prefix: dest });
+      await load();
+    } catch (err) {
+      onNotice(shown(err));
+    }
+  }
+
+  function takeFileDrop(paths: string[], dest: string) {
+    const decision = acceptFileDrop(paths, Date.now(), recentDrop.current);
+    recentDrop.current = decision.recent;
+    if (decision.accept) void upload(paths, dest);
+  }
+
+  function osFilePaths(event: DragEvent): string[] {
+    return [...event.dataTransfer.files]
+      .map((file) => (file as File & { path?: string }).path)
+      .filter((path): path is string => !!path);
+  }
+
+  uploadRef.current = upload;
+
+  useEffect(() => {
+    if (import.meta.env.VITE_E2E === "1") return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          setDropping(false);
+          setDropTarget(null);
+          return;
+        }
+        const point = dropClientPoint(payload.position, window.devicePixelRatio || 1, dropPlatform(navigator.userAgent));
+        const hovered = readDropFolder(document.elementFromPoint(point.x, point.y));
+        if (payload.type === "drop") {
+          setDropping(false);
+          setDropTarget(null);
+          const decision = acceptFileDrop(payload.paths, Date.now(), recentDrop.current);
+          recentDrop.current = decision.recent;
+          if (decision.accept) uploadRef.current(payload.paths, uploadFolderForDrop(hovered, prefixRef.current));
+          return;
+        }
+        setDropping(true);
+        setDropTarget(hovered);
+      }))
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  async function download(paths: string[]) {
+    if (account && !account.gate.can_download) {
+      onNotice(account.gate.summary || "Downloads are blocked until you top up.");
+      return;
+    }
+    try {
+      const chosen = await invoke<string>("download_selection", { paths });
+      const place = shortPlace(chosen ?? "");
+      if (place) onNotice(`Downloads go to: ${place}`);
+    } catch (err) {
+      onNotice(shown(err));
+    }
+  }
+
+  async function runBulk(
+    paths: string[],
+    label: string,
+    event: string,
+    call: () => Promise<BulkReport | null | undefined>,
+    notice: (failed: number, total: number) => string,
+    thrown: string,
+  ) {
+    if (busy.current || paths.length === 0) return;
+    busy.current = true;
+    const snapshot = entries ?? [];
+    const chosen = snapshot.filter((entry) => paths.includes(entry.path));
+    for (const path of paths) pendingHide.current.add(path);
+    setEntries(withoutPaths(snapshot, paths));
+    setSelected([]);
+    setMenu(null);
+    setMoving(false);
+    setDropTarget(null);
+    setActivity({ label, done: 0, total: paths.length });
+    const stop = await listenBulk(event, (tick) => {
+      setActivity({ label, done: tick.done, total: tick.total || paths.length });
+    });
+    try {
+      const report = await call();
+      const failed = report?.failed ?? [];
+      for (const path of paths) pendingHide.current.delete(path);
+      if (failed.length) setEntries((current) => mergeBack(current ?? [], chosen, failed));
+      await load();
+      onNotice(notice(failed.length, chosen.length || paths.length));
+    } catch (err) {
+      for (const path of paths) pendingHide.current.delete(path);
+      setEntries((current) => mergeBack(current ?? [], chosen, paths));
+      onNotice(plainNotice(shown(err), thrown));
+      await load();
+    } finally {
+      stop();
+      setActivity(null);
+      busy.current = false;
+    }
+  }
+
+  async function trash(paths: string[]) {
+    const snapshot = entries ?? [];
+    const chosen = snapshot.filter((entry) => paths.includes(entry.path));
+    const folders = chosen.filter((entry) => entry.entry_kind === "folder").map((entry) => entry.path);
+    const files = chosen.filter((entry) => entry.entry_kind !== "folder").map((entry) => entry.path);
+    const total = chosen.length;
+    await runBulk(
+      chosen.map((entry) => entry.path),
+      "Moving to Trash",
+      "discard-progress",
+      () => invoke<BulkReport>("trash_paths", { paths: files, folders }),
+      trashResult,
+      trashResult(total, total),
+    );
+  }
+
+  async function createFolder(event: FormEvent) {
+    event.preventDefault();
+    try {
+      await invoke("create_folder", { parent: prefix, name: folderName });
+      setNaming(false);
+      setFolderName("");
+      await load();
+    } catch (err) {
+      onNotice(shown(err));
+    }
+  }
+
+  function isMedia(entry: Entry) {
+    return entry.media === "image" || entry.media === "video_native" || entry.media === "video_remux";
+  }
+
+  const mediaItems = (entries ?? []).filter(isMedia);
+  const openMedia = useCallback(async (entry: Entry) => play(entry.object_id || ""), []);
+
+  async function openEntry(entry: Entry) {
+    if (entry.entry_kind === "folder") {
+      setPrefix(entry.path);
+      setSelected([]);
+      return;
+    }
+    if (!isMedia(entry)) return;
+    if (account && !account.gate.can_download) {
+      onNotice(account.gate.summary || "Downloads are blocked until you top up.");
+      return;
+    }
+    const index = mediaItems.findIndex((item) => item.path === entry.path);
+    setViewer(index >= 0 ? index : 0);
+  }
+
+  function selectAt(path: string, event: MouseEvent) {
+    if (event.button !== 0) return;
+    const paths = (entries ?? []).map((entry) => entry.path);
+    if (event.shiftKey && anchor.current) {
+      const start = paths.indexOf(anchor.current);
+      const end = paths.indexOf(path);
+      if (start >= 0 && end >= 0) {
+        const [lo, hi] = start < end ? [start, end] : [end, start];
+        setSelected(paths.slice(lo, hi + 1));
+        return;
+      }
+    }
+    if (event.metaKey || event.ctrlKey) {
+      setSelected((current) => current.includes(path) ? current.filter((item) => item !== path) : [...current, path]);
+    } else {
+      setSelected([path]);
+    }
+    anchor.current = path;
+  }
+
+  function toggleCheck(path: string, event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    setSelected((current) => current.includes(path) ? current.filter((item) => item !== path) : [...current, path]);
+    anchor.current = path;
+  }
+
+  function isInternalDrag(event: DragEvent) {
+    return internalDrag.current || Array.from(event.dataTransfer.types).includes(INTERNAL_DRAG);
+  }
+
+  function isOsFileDrag(event: DragEvent) {
+    if (isInternalDrag(event)) return false;
+    return Array.from(event.dataTransfer.types).includes("Files");
+  }
+
+  function onItemDragStart(event: DragEvent, path: string) {
+    internalDrag.current = true;
+    const paths = selected.includes(path) ? selected : [path];
+    if (!selected.includes(path)) setSelected(paths);
+    event.dataTransfer.setData(INTERNAL_DRAG, JSON.stringify(paths));
+    event.dataTransfer.effectAllowed = "move";
+  }
+
+  function onItemDragEnd() {
+    internalDrag.current = false;
+    setDropTarget(null);
+    setDropping(false);
+  }
+
+  function onFolderDrop(event: DragEvent, folder: string) {
+    if (isInternalDrag(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      void moveTo(readInternalPaths(event, folder), folder);
+      return;
+    }
+    if (!isOsFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDropping(false);
+    setDropTarget(null);
+    takeFileDrop(osFilePaths(event), folder);
+  }
+
+  async function moveTo(paths: string[], dest: string) {
+    const movingPaths = paths.filter((path) => path !== dest && !dest.startsWith(`${path}/`));
+    await runBulk(
+      movingPaths,
+      "Moving",
+      "move-progress",
+      () => invoke<BulkReport>("move_into", { paths: movingPaths, dest }),
+      moveResult,
+      "Couldn't move those items. Try again.",
+    );
+  }
+
+  function readInternalPaths(event: DragEvent, fallback: string) {
+    const raw = event.dataTransfer.getData(INTERNAL_DRAG);
+    if (!raw) return selected.includes(fallback) ? selected : [fallback];
+    try {
+      const parsed = JSON.parse(raw) as string[];
+      return parsed.length ? parsed : [fallback];
+    } catch {
+      return [fallback];
+    }
+  }
+
+  const crumbs = prefix ? prefix.split("/") : [];
+  const selectedEntry = selected.length === 1 ? entries?.find((entry) => entry.path === selected[0]) : undefined;
+  const menuPaths = menu?.path ? (selected.includes(menu.path) ? selected : [menu.path]) : [];
+  const showDetails = detailsShown(settings);
+  const showPanel = showDetails && (!narrow || selected.length === 1);
+  const picked = (entries ?? []).filter((entry) => selected.includes(entry.path));
+  const pickedFiles = picked.filter((entry) => entry.entry_kind === "file").length;
+  const pickedFolders = picked.filter((entry) => entry.entry_kind === "folder").length;
+  const pickedBytes = picked.reduce((sum, entry) => sum + Math.max(0, entry.size), 0);
+  const uploadsBlocked = !!account && !account.gate.can_upload;
+  const gateText = account ? plainGateBanner(account.gate.summary, account.gate.can_upload, account.gate.can_download) : null;
+
+  function setDetails(open: boolean) {
+    if (detailsShown(settings) === open) return;
+    onSettings({ ...settings, details: open });
+  }
+
+  useEffect(() => {
+    if (selected.length !== 1) {
+      setDetailsReady(false);
+      return;
+    }
+    setDetailsReady(false);
+    const timer = window.setTimeout(() => setDetailsReady(true), 300);
+    return () => window.clearTimeout(timer);
+  }, [selected]);
+
+  useEffect(() => {
+    if (!moving) return;
+    let cancel = false;
+    listFolders(selected)
+      .then((paths) => {
+        if (!cancel) setMoveFolders(paths);
+      })
+      .catch(() => {
+        if (!cancel) setMoveFolders([]);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [moving, selected]);
+
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 899px)");
+    const apply = () => setNarrow(query.matches);
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, []);
+  const menuEntry = menu?.path ? entries?.find((entry) => entry.path === menu.path) : undefined;
+
+  return (
+    <>
+      <div className="toolbar">
+        <Crumbs
+          crumbs={[{ label: "Files", path: "" }, ...crumbs.map((part, index) => ({ label: part, path: crumbs.slice(0, index + 1).join("/") }))]}
+          dropTarget={dropTarget}
+          onOpen={setPrefix}
+          onDragOver={(event, path) => {
+            if (!isInternalDrag(event) && !isOsFileDrag(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setDropTarget(path);
+          }}
+          onDrop={(event, path) => onFolderDrop(event, path)}
+        />
+        <label className="search-field">
+          <Search size={14} />
+          <input id="search" className="search" type="search" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <kbd>Ctrl K</kbd>
+        </label>
+        <button className="icon-btn" title={view === "grid" ? "List" : "Grid"} aria-label={view === "grid" ? "List" : "Grid"} onClick={() => setView(view === "grid" ? "list" : "grid")}>
+          {view === "grid" ? <List size={16} /> : <LayoutGrid size={16} />}
+        </button>
+        <Choice
+          label="Sort"
+          value={sort}
+          options={[
+            { value: "name", label: "Name" },
+            { value: "size", label: "Size" },
+            { value: "updated", label: "Date" },
+          ]}
+          onChange={setSort}
+        />
+        <Tip text={narrow && selected.length !== 1 ? "Select one item to see details." : "Details"}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Details"
+            aria-pressed={showPanel}
+            onClick={() => {
+              if (narrow && selected.length !== 1) {
+                setDetails(true);
+                return;
+              }
+              setDetails(!detailsShown(settings));
+            }}
+          >
+            <PanelRight size={16} />
+          </button>
+        </Tip>
+        <button className="icon-btn" title="New folder" aria-label="New folder" onClick={() => { setFolderName(""); setNaming(true); }}><FolderPlus size={16} /></button>
+        <div className={uploadsBlocked ? "split paused" : "split"}>
+          <button
+            className="btn primary"
+            disabled={uploadsBlocked}
+            title={uploadsBlocked ? UPLOADS_PAUSED : "Upload"}
+            onClick={() => invoke<string[]>("pick_upload").then(upload)}
+          >
+            Upload
+          </button>
+          <Tip text={uploadsBlocked ? UPLOADS_PAUSED : "Upload options"}>
+            <button
+              ref={uploadMenuAnchor}
+              className="btn primary caret"
+              aria-label="Upload options"
+              aria-expanded={uploadOpen}
+              onClick={() => setUploadOpen((open) => !open)}
+            >
+              <ChevronDown size={14} />
+            </button>
+          </Tip>
+          {uploadOpen && (
+            <AnchoredMenu anchor={uploadMenuAnchor.current} align="right" onClose={() => setUploadOpen(false)}>
+              {uploadsBlocked ? (
+                <>
+                  <button role="menuitem" disabled>Files</button>
+                  <button role="menuitem" disabled>Folder</button>
+                  <p className="menu-note">Top up to upload</p>
+                </>
+              ) : (
+                <>
+                  <button role="menuitem" onClick={() => { setUploadOpen(false); invoke<string[]>("pick_upload").then(upload); }}>Files</button>
+                  <button role="menuitem" onClick={() => { setUploadOpen(false); invoke<string[]>("pick_folder_upload").then(upload); }}>Folder</button>
+                </>
+              )}
+            </AnchoredMenu>
+          )}
+        </div>
+      </div>
+      <div className={`browser${showPanel ? " details-open" : ""}${narrow ? " narrow" : ""}`}>
+      <div className="pane">
+      <div
+        className={dropping ? "content drop" : "content"}
+        onContextMenu={(event) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, path: null }); }}
+        onDragOver={(event) => { if (!isOsFileDrag(event)) return; event.preventDefault(); setDropping(true); setDropTarget(readDropFolder(event.target as Element)); }}
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }}
+        onClick={(event) => {
+          const el = event.target as HTMLElement;
+          if (!el.closest(".tile, .list-row, button, a, input, select")) setSelected([]);
+        }}
+        onDrop={(event) => {
+          if (isInternalDrag(event)) {
+            event.preventDefault();
+            setDropping(false);
+            return;
+          }
+          if (!isOsFileDrag(event)) return;
+          event.preventDefault();
+          setDropping(false);
+          setDropTarget(null);
+          const hovered = readDropFolder(event.target as Element);
+          takeFileDrop(osFilePaths(event), uploadFolderForDrop(hovered, prefix));
+        }}
+      >
+        {gateText && (
+          <div className="banner" role="status">
+            <p>{gateText}</p>
+            <button className="btn" onClick={() => invoke("open_dashboard")}>Top up</button>
+          </div>
+        )}
+        {activity && (
+          <div className="banner progress" role="status">
+            <Loader2 size={16} className="spin" />
+            <p>{activityLabel(activity.label, activity.done, activity.total)}</p>
+          </div>
+        )}
+        {error && <p className="error">{error}</p>}
+        {(entries === null || (syncing && entries.length === 0)) && <p className="lede">Loading your files…</p>}
+        {entries?.length === 0 && !activity && !syncing && (
+          <div className="empty">
+            <div>
+              {!query && <Lockup variant="mark" />}
+              <h2>{query ? "No matches" : "This folder is empty"}</h2>
+              <p>Drop files here, or upload a folder. Video plays from here without downloading the whole file.</p>
+            </div>
+          </div>
+        )}
+        {view === "grid" ? (
+          <div className="grid">
+            {entries?.map((entry) => (
+              <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
+                <div className="thumb">
+                  {entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}
+                  {(entry.media === "video_native" || entry.media === "video_remux") && (
+                    <span className="play-badge" role="img" aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }}><Play size={16} /></span>
+                  )}
+                  {entry.entry_kind !== "folder" && <span className="type-badge">{typeLabel(entry)}</span>}
+                </div>
+                <strong>{entry.name}</strong>
+                <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)} · {formatDay(entry.updated)}</span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="list">
+            <div className="list-head"><span /><span /><span>Name</span><span>Size</span><span>Date</span></div>
+            {entries?.map((entry) => (
+              <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onKeyDown={(event) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
+                <span className="list-thumb">{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
+                <strong>{entry.name}</strong>
+                <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)}</span>
+                <span className="meta when">{formatWhen(entry.updated)}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {dropping && (
+          <div className="drop-overlay" role="status">
+            <strong>Drop to upload</strong>
+            <p>Files are added to {(dropTarget ?? prefix) || "Files"}.</p>
+          </div>
+        )}
+      </div>
+      {selected.length > 0 && (
+        <div className={`selection-bar${narrow ? " compact" : ""}`} role="toolbar" aria-label="Selection">
+          <span>{selected.length} selected</span>
+          <button className="btn" aria-label="Download" onClick={() => download(selected)}><Download size={14} /><span className="bar-label">Download</span></button>
+          <button className="btn" aria-label="Move" onClick={() => { setDestPath(""); setMoving(true); }}><FolderInput size={14} /><span className="bar-label">Move</span></button>
+          <button className="btn danger" aria-label="Move to trash" onClick={() => trash(selected)}><Trash2 size={14} /><span className="bar-label">Move to trash</span></button>
+          <Tip text="Clear selection">
+            <button type="button" className="icon-btn" aria-label="Clear selection" onClick={() => setSelected([])}><X size={14} /></button>
+          </Tip>
+        </div>
+      )}
+      </div>
+      {showPanel && (
+        <aside className={detailsReady || !selectedEntry ? "inspector ready" : "inspector"} id="inspector" aria-label="Details">
+          <div className="inspector-head">
+            <Tip text="Close">
+            <button type="button" className="icon-btn" aria-label="Close details" onClick={() => setDetails(false)}>
+              <X size={16} />
+            </button>
+            </Tip>
+          </div>
+          {selected.length === 0 && <p className="lede">Select a file to see details.</p>}
+          {selected.length > 1 && (
+            <>
+              <h2>{selected.length} items selected</h2>
+              <p className="lede">{formatBytes(pickedBytes)}</p>
+              <p className="lede">{selectionSummary(pickedFiles, pickedFolders)}</p>
+            </>
+          )}
+          {selectedEntry && (
+            <>
+          <div className="inspector-preview">
+            {selectedEntry.sha256 && thumbs[selectedEntry.sha256] ? <img src={thumbs[selectedEntry.sha256]} alt="" /> : <Glyph entry={selectedEntry} />}
+          </div>
+          <h2>{selectedEntry.name}</h2>
+          <dl>
+            <dt>Size</dt><dd>{selectedEntry.entry_kind === "folder" ? (selectedEntry.size > 0 ? formatBytes(selectedEntry.size) : "Empty") : formatBytes(selectedEntry.size)}</dd>
+            <dt>Type</dt><dd>{typeLabel(selectedEntry)}</dd>
+            <dt>Modified</dt><dd>{formatRelative(selectedEntry.updated)} · {formatWhen(selectedEntry.updated)}</dd>
+            {selectedEntry.entry_kind === "file" && <><dt>SHA-256</dt><dd className="sha">{selectedEntry.sha256 || "—"}</dd></>}
+          </dl>
+          {selectedEntry.entry_kind === "folder" && <p className="legal">Includes everything inside this folder.</p>}
+          {selectedEntry.entry_kind === "file" && (
+            <Versions
+              path={selectedEntry.path}
+              current={selectedEntry}
+              thumbs={thumbs}
+              onRestored={async () => { await load(); }}
+              onError={(message) => onNotice(message)}
+            />
+          )}
+            </>
+          )}
+        </aside>
+      )}
+      </div>
+      {viewer !== null && (
+        <Viewer
+          items={mediaItems}
+          index={viewer}
+          onIndex={setViewer}
+          onClose={() => setViewer(null)}
+          open={openMedia}
+        />
+      )}
+      {menu && (
+        <>
+        <button className="menu-backdrop" aria-label="Close menu" onClick={() => setMenu(null)} />
+        <div className="menu" style={{ left: menu.x, top: menu.y }} role="menu">
+          {!menu.path && selected.length === 0 && <button role="menuitem" onClick={() => { setMenu(null); setFolderName(""); setNaming(true); }}>New folder</button>}
+          {menuEntry?.entry_kind === "file" && (
+            <button role="menuitem" onClick={() => { setSelected([menuEntry.path]); setMenu(null); }}>Details</button>
+          )}
+          {menu.path && <button role="menuitem" onClick={() => download(menuPaths)}>Download</button>}
+          {menu.path && <button role="menuitem" onClick={() => { setDestPath(""); setMoving(true); setMenu(null); }}>Move</button>}
+          {menu.path && <button role="menuitem" onClick={() => trash(menuPaths)}>Move to trash</button>}
+        </div>
+        </>
+      )}
+      {moving && (
+        <Overlay label="Move">
+          <form className="prompt" onSubmit={(event) => { event.preventDefault(); void moveTo(selected, destPath.trim()); }}>
+            <h2>Move</h2>
+            <p className="lede">Pick a folder, or leave the box empty for the top level.</p>
+            <label htmlFor="move-dest">Destination folder</label>
+            <input id="move-dest" autoFocus value={destPath} onChange={(event) => setDestPath(event.target.value)} placeholder="Type a folder, or pick one" />
+            <div className="folder-picks" role="listbox" aria-label="Folders">
+              <button type="button" className={destPath === "" ? "picked" : undefined} onClick={() => setDestPath("")}>Files</button>
+              {moveFolders.map((folder) => (
+                <button type="button" key={folder} className={destPath === folder ? "picked" : undefined} onClick={() => setDestPath(folder)}>{folder}</button>
+              ))}
+            </div>
+            <div className="actions">
+              <button className="btn primary">Move</button>
+              <button type="button" className="btn" onClick={() => setMoving(false)}>Cancel</button>
+            </div>
+          </form>
+        </Overlay>
+      )}
+      {naming && (
+        <Overlay label="New folder">
+          <form className="prompt" onSubmit={createFolder}>
+            <h2>New folder</h2>
+            <p className="lede">Creates an empty folder in the folder you are viewing.</p>
+            <label htmlFor="folder-name">Name</label>
+            <input id="folder-name" autoFocus value={folderName} onChange={(event) => setFolderName(event.target.value)} />
+            <div className="actions">
+              <button className="btn primary" disabled={!folderName.trim()}>Create</button>
+              <button type="button" className="btn" onClick={() => setNaming(false)}>Cancel</button>
+            </div>
+          </form>
+        </Overlay>
+      )}
+      <Queue jobs={jobs} onAction={(id, action) => invoke("transfer_action", { id, action }).then(() => transfers().then(setJobs))} />
+    </>
+  );
+}
+
+function selectionSummary(files: number, folders: number): string {
+  const parts: string[] = [];
+  if (files === 1) parts.push("1 file");
+  else if (files > 1) parts.push(`${files} files`);
+  if (folders === 1) parts.push("1 folder");
+  else if (folders > 1) parts.push(`${folders} folders`);
+  return parts.join(", ");
+}
+
+function typeLabel(entry: Entry): string {
+  if (entry.entry_kind === "folder") return "Folder";
+  if (entry.media === "image") return "Image";
+  if (entry.media === "video_native" || entry.media === "video_remux") return "Video";
+  const ext = entry.name.includes(".") ? entry.name.split(".").pop() : "";
+  return ext ? ext.toUpperCase() : "File";
+}
+
+function Glyph({ entry }: { entry: Entry }) {
+  if (entry.entry_kind === "folder") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3.5 7.2A2.2 2.2 0 0 1 5.7 5h3.2l1.7 1.8h7.7a2.2 2.2 0 0 1 2.2 2.2v8.3a2.2 2.2 0 0 1-2.2 2.2H5.7a2.2 2.2 0 0 1-2.2-2.2V7.2Z" />
+      </svg>
+    );
+  }
+  if (entry.media === "image") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 4.5h14A1.5 1.5 0 0 1 20.5 6v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5Zm3.2 4.1a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2ZM5.2 17.2h13.6l-4.3-5.4-2.6 3.1-1.8-1.8-4.9 4.1Z" />
+      </svg>
+    );
+  }
+  if (entry.media === "video_native" || entry.media === "video_remux") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h7A2.5 2.5 0 0 1 16 6.5v11A2.5 2.5 0 0 1 13.5 20h-7A2.5 2.5 0 0 1 4 17.5v-11Zm12.2 2.1 3.1-1.6c.5-.2 1.2.1 1.2.7v8.6c0 .6-.7.9-1.2.7l-3.1-1.6v-6.8Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 3.5h7.2L20 9.2V19a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 6 19V5A1.5 1.5 0 0 1 7.5 3.5H7Zm6.5 1.2V9H18" />
+    </svg>
+  );
+}
+
+function Versions({ path, current, thumbs, onRestored, onError }: {
+  path: string;
+  current: Entry | null;
+  thumbs: Record<string, string>;
+  onRestored: () => void;
+  onError: (message: string) => void;
+}) {
+  const [rows, setRows] = useState<Version[] | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    versions(path).then((next) => {
+      setRows(next);
+      const visual = current && (current.media === "image" || current.media === "video_native" || current.media === "video_remux");
+      if (!visual) return;
+      invoke<Array<{ sha256: string; url: string | null }>>("ensure_thumbs", {
+        items: next.map((row) => ({
+          sha256: row.sha256,
+          objectId: row.object_id,
+          logicalPath: row.logical_path,
+          media: current.media,
+        })),
+      }).catch(() => undefined);
+    }).catch((err) => setLoadError(shown(err)));
+  }, [path, current]);
+
+  async function restore(objectId: string) {
+    setBusy(objectId);
+    try {
+      await invoke("restore_version", { objectId });
+      onRestored();
+    } catch (err) {
+      onError(shown(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="versions embedded" aria-label={`Version history of ${path}`}>
+        <h3>Version history</h3>
+        <p className="lede">Earlier copies of this file, kept when you upload it again. Restore makes one the current copy.</p>
+        {loadError && <p className="error">{loadError}</p>}
+        {rows === null && !loadError && <p>Loading versions…</p>}
+        {rows?.length === 0 && <p className="history-empty">No earlier versions of this file. Uploading it again keeps this copy.</p>}
+        <ol className="version-list">
+          {rows?.map((row, index) => (
+            <li key={row.object_id}>
+              {thumbs[row.sha256] ? <img className="version-preview" src={thumbs[row.sha256]} alt="" /> : null}
+              <div>
+                <strong>Version {index + 1}</strong>
+                <span className="meta">{formatRelative(row.remote_updated)} · {formatWhen(row.remote_updated)} · {formatBytes(row.size)}</span>
+              </div>
+              <button className="btn" disabled={busy !== null} onClick={() => restore(row.object_id)}>{busy === row.object_id ? "Restoring…" : "Restore"}</button>
+            </li>
+          ))}
+          {current && (
+            <li className="current">
+              <div>
+                <strong>Current</strong>
+                <span className="meta">{formatRelative(current.updated)} · {formatWhen(current.updated)} · {formatBytes(current.size)}</span>
+              </div>
+            </li>
+          )}
+        </ol>
+    </section>
+  );
+}

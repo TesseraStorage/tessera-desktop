@@ -1,0 +1,56 @@
+import { describe, expect, it } from "vitest";
+import {
+  acceptFileDrop,
+  dropClientPoint,
+  dropPlatform,
+  readDropFolder,
+  uploadFolderForDrop,
+} from "./drop";
+
+function tagged(folder: string) {
+  return {
+    closest(selector: string) {
+      return selector === "[data-drop-folder]" ? this : null;
+    },
+    getAttribute(name: string) {
+      return name === "data-drop-folder" ? folder : null;
+    },
+  };
+}
+
+describe("file drops", () => {
+  it("keeps macOS and Linux positions in page pixels and scales Windows", () => {
+    const position = { x: 400, y: 220 };
+    expect(dropClientPoint(position, 2, "macos")).toEqual(position);
+    expect(dropClientPoint(position, 2, "linux")).toEqual(position);
+    expect(dropClientPoint(position, 2, "windows")).toEqual({ x: 200, y: 110 });
+    expect(dropPlatform("Mozilla/5.0 (Macintosh; Intel Mac OS X)")).toBe("macos");
+    expect(dropPlatform("Mozilla/5.0 (Windows NT 10.0)")).toBe("windows");
+    expect(dropPlatform("Mozilla/5.0 (X11; Linux x86_64)")).toBe("linux");
+  });
+
+  it("uploads into the folder under the pointer, otherwise the open folder", () => {
+    const folder = tagged("Movies/Classics");
+    const label = { closest: (sel: string) => folder.closest(sel), getAttribute: () => null };
+    expect(readDropFolder(label)).toBe("Movies/Classics");
+    expect(uploadFolderForDrop(readDropFolder(label), "Movies")).toBe("Movies/Classics");
+
+    const root = tagged("");
+    expect(readDropFolder(root)).toBe("");
+    expect(uploadFolderForDrop("", "Movies")).toBe("");
+
+    const file = { closest: () => null, getAttribute: () => null };
+    expect(readDropFolder(file)).toBeNull();
+    expect(uploadFolderForDrop(readDropFolder(file), "Movies")).toBe("Movies");
+  });
+
+  it("accepts one drop when the window and the page both report it", () => {
+    const first = acceptFileDrop(["/tmp/a.mp4"], 1_000, null);
+    expect(first.accept).toBe(true);
+    const again = acceptFileDrop(["/tmp/a.mp4"], 1_200, first.recent);
+    expect(again.accept).toBe(false);
+    const later = acceptFileDrop(["/tmp/a.mp4"], 2_000, again.recent);
+    expect(later.accept).toBe(true);
+    expect(acceptFileDrop([], 2_100, later.recent).accept).toBe(false);
+  });
+});

@@ -1,0 +1,155 @@
+import { useState, useEffect } from "react";
+import { ChevronDown, Globe, X } from "lucide-react";
+import { invoke } from "../api";
+import { holdWindowFullscreen } from "../fullscreen";
+import { Overlay } from "./Overlay";
+import { Tip } from "./Tip";
+import { formatBytes } from "../format";
+import { homePoint, type HomePoint } from "../here";
+import { transferStatus } from "../transferStatus";
+import { visibleTransfers } from "../transfers";
+import { WorldMap, type MapPlace } from "./WorldMap";
+import type { Job } from "../types";
+
+function finishing(job: Job): boolean {
+  return (
+    job.direction === "upload" &&
+    (job.status === "finishing" ||
+      (job.status === "running" && job.bytes_total > 0 && job.bytes_done >= job.bytes_total))
+  );
+}
+
+function extraError(job: Job): string {
+  const error = job.error?.trim();
+  if (!error) return "";
+  const status = transferStatus(job).toLowerCase();
+  if (status.includes(error.toLowerCase())) return "";
+  if (job.status === "cancelled" && error.toLowerCase().includes("cancel")) return "";
+  return ` · ${error}`;
+}
+
+function finished(job: Job): boolean {
+  return job.status === "done" || job.status === "failed" || job.status === "cancelled";
+}
+
+function fileName(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
+export function Queue({
+  jobs,
+  onAction,
+}: {
+  jobs: Job[];
+  onAction: (id: string, action: string) => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const [mapId, setMapId] = useState<string | null>(null);
+  const [places, setPlaces] = useState<MapPlace[]>([]);
+  const [home] = useState<HomePoint | null>(() => homePoint());
+  const visible = visibleTransfers(jobs);
+  const mapped = visible.find((job) => job.id === mapId) ?? null;
+
+  useEffect(() => {
+    if (mapId && !jobs.some((job) => job.id === mapId)) setMapId(null);
+  }, [jobs, mapId]);
+
+  useEffect(() => {
+    if (!mapId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      void holdWindowFullscreen();
+      setMapId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mapId]);
+
+  useEffect(() => {
+    if (!mapId) return;
+    let cancel = false;
+    const load = () => {
+      invoke<MapPlace[]>("upload_places", { jobId: mapId })
+        .then((next) => {
+          if (!cancel) setPlaces(next);
+        })
+        .catch(() => {
+          if (!cancel) setPlaces([]);
+        });
+    };
+    load();
+    const timer = window.setInterval(load, 1000);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+    };
+  }, [mapId]);
+
+  if (visible.length === 0 && !mapped) return null;
+  return (
+    <section className="queue" aria-label="Transfers">
+      <header>
+        <button type="button" className="collapse" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+          <ChevronDown size={14} style={{ transform: open ? "none" : "rotate(-90deg)" }} /> Transfers
+        </button>
+        <span>{visible.length}</span>
+        <button className="btn" onClick={() => onAction("", "clear")}>Clear finished</button>
+      </header>
+      {open && visible.map((job) => {
+        const pct = job.bytes_total > 0 ? Math.min(100, (job.bytes_done / job.bytes_total) * 100) : 0;
+        const secure = finishing(job);
+        const bar = job.status === "done" || secure ? 100 : pct;
+        const upload = job.direction === "upload";
+        return (
+          <div className="job" key={job.id}>
+            <div className="job-main">
+              <strong title={job.remote_path}>{job.remote_path}</strong>
+              <div className="meta">
+                <span className={`pill ${secure ? "finishing" : job.status}`}>{transferStatus(job)}</span>
+                {extraError(job)}
+                {" · "}
+                {secure ? `${formatBytes(job.bytes_done)} sent` : `${formatBytes(job.bytes_done)} / ${formatBytes(job.bytes_total)}`}
+              </div>
+              {job.status !== "cancelled" && <div className="bar"><i style={{ width: `${bar}%` }} /></div>}
+            </div>
+            <span />
+            <div className="row">
+              {(job.status === "running" || job.status === "queued") && !secure ? <button className="btn" onClick={() => onAction(job.id, "pause")}>Pause</button> : null}
+              {job.status === "paused" ? <button className="btn" onClick={() => onAction(job.id, "resume")}>Resume</button> : null}
+              {finished(job) && job.status !== "done" ? <button className="btn" onClick={() => onAction(job.id, "retry")}>Retry</button> : null}
+              {upload ? (
+                <Tip text="Where it's going">
+                <button className="btn square" aria-label="Where it's going" onClick={() => setMapId(job.id)}>
+                  <Globe size={16} strokeWidth={2} aria-hidden="true" />
+                </button>
+                </Tip>
+              ) : null}
+              {!finished(job) ? <Tip text="Cancel"><button className="btn square" aria-label="Cancel" onClick={() => onAction(job.id, "cancel")}><X size={14} /></button></Tip> : null}
+              {finished(job) ? <button className="btn" onClick={() => onAction(job.id, "dismiss")}>Dismiss</button> : null}
+            </div>
+          </div>
+        );
+      })}
+      {mapped && (
+        <Overlay label="Where it's going">
+          <div className="prompt map-card">
+            <div className="viewer-title">
+              <h2>Where it's going</h2>
+              <Tip text="Close"><button type="button" className="viewer-close" aria-label="Close" onClick={() => setMapId(null)}><X size={18} /></button></Tip>
+            </div>
+            <p className="lede">{fileName(mapped.remote_path)}</p>
+            <p className="lede">
+              {places.length === 0
+                ? "Waiting for the first piece to land."
+                : `Stored on ${places.length} ${places.length === 1 ? "host" : "hosts"}. A larger blue dot has more of the file.`}
+              {home ? " Lines start at this computer and end at those hosts." : ""}
+            </p>
+            {places.length > 0 && <WorldMap places={places} home={home} />}
+          </div>
+        </Overlay>
+      )}
+    </section>
+  );
+}

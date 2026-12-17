@@ -1,0 +1,36 @@
+[package]
+name = "tessera-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tessera Desktop"
+publish = false
+
+[features]
+app-store = []
+
+[lib]
+name = "tessera_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+chrono.workspace = true
+dirs = "6"
+hostname = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tessera-billing.workspace = true
+tessera-client.workspace = true
+tessera-model.workspace = true
+tessera_storage = { path = "../third_party/tessera-sdk" }
+tokio.workspace = true
+tokio-util = "0.7"

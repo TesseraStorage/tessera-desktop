@@ -1,0 +1,47 @@
+{
+  "note": "LGPL builds only. Checksums are of the downloaded archive, verified before extract. Binaries are not committed.",
+  "targets": {
+    "x86_64-unknown-linux-gnu": {
+      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-06-12-40/ffmpeg-n8.1.4-4-g49be4137df-linux64-lgpl-8.1.tar.xz",
+      "sha256": "9740b38685700d9d66cee90398c201d1905839d4d0fc3f0f3af35fa89fb92425",
+      "format": "tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "BtbN/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-06-12-40 (no --enable-gpl)"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-06-12-40/ffmpeg-n8.1.4-4-g49be4137df-linuxarm64-lgpl-8.1.tar.xz",
+      "sha256": "c2fdfb54f8c4cd57339dbdc22fc85a0fcbedb2dcae3878cac522507d02093773",
+      "format": "tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "BtbN/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-06-12-40 (no --enable-gpl)"
+    },
+    "x86_64-pc-windows-msvc": {
+      "url": "https://github.com/mt-mograph/ffmpeg-lgpl/releases/download/8.1.2/ffmpeg-win32-x64.gz",
+      "sha256": "3b54a9c2107cc1e4044c48ff3ea534b59e44869650a9326835c36fde5e8444cd",
+      "format": "gz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "mt-mograph/ffmpeg-lgpl 8.1.2 (built without --enable-gpl, --enable-nonfree, or --enable-version3)"
+    },
+    "aarch64-pc-windows-msvc": {
+      "url": "https://github.com/mt-mograph/ffmpeg-lgpl/releases/download/8.1.2/ffmpeg-win32-x64.gz",
+      "sha256": "3b54a9c2107cc1e4044c48ff3ea534b59e44869650a9326835c36fde5e8444cd",
+      "format": "gz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "mt-mograph/ffmpeg-lgpl 8.1.2 x64 binary, used under emulation on Windows ARM"
+    },
+    "aarch64-apple-darwin": {
+      "url": "https://github.com/mt-mograph/ffmpeg-lgpl/releases/download/8.1.2/ffmpeg-darwin-arm64.gz",
+      "sha256": "0c6dd6d1d0197048be12263ad34afc7f99464ea18679abca7aa111a94107b3c4",
+      "format": "gz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "mt-mograph/ffmpeg-lgpl 8.1.2 darwin-arm64"
+    },
+    "x86_64-apple-darwin": {
+      "url": "https://github.com/mt-mograph/ffmpeg-lgpl/releases/download/8.1.2/ffmpeg-darwin-x64.gz",
+      "sha256": "6e03487ac953e64a39d9372fbfa883cbdf756be14dd88aeb85a37b6562e25196",
+      "format": "gz",
+      "license": "LGPL-2.1-or-later",
+      "publisher": "mt-mograph/ffmpeg-lgpl 8.1.2 darwin-x64"
+    }
+  }
+}
