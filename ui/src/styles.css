@@ -223,28 +223,11 @@ textarea { min-height: 64px; resize: vertical; }
 .nav-rest, .nav-foot { display: flex; flex-direction: column; gap: 2px; }
 .nav-foot { margin-top: auto; }
 .nav-files {
-  display: flex;
-  align-items: center;
   min-width: 0;
   border-radius: 8px;
 }
-.nav-files .nav-item { flex: 1; min-width: 0; }
-.nav-files .folder-glyph { width: 16px; height: 14px; flex: none; }
 .nav-files.current { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
 .nav-files.current .nav-item { background: transparent; box-shadow: none; color: var(--ink); }
-.nav button.nav-disclosure {
-  width: 22px;
-  height: 28px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  flex: none;
-  color: var(--muted);
-  border-radius: 6px;
-}
-.nav-disclosure.spacer { display: block; width: 22px; height: 28px; flex: none; }
-.nav-disclosure svg { transition: transform 140ms ease; }
-.nav-disclosure svg.open { transform: rotate(90deg); }
 .folder-tree {
   flex: 0 1 auto;
   min-height: 0;
@@ -255,16 +238,52 @@ textarea { min-height: 64px; resize: vertical; }
 .tree-row {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   min-width: 0;
   border-radius: 8px;
 }
+.tree-chevron {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: grid;
+  place-items: center;
+}
+.nav button.tree-disclosure {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--muted);
+  border-radius: 4px;
+}
+.nav button.tree-disclosure svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  transform-origin: 50% 50%;
+  transition: transform 140ms ease;
+}
+.nav button.tree-disclosure[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
 .nav button.tree-item {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 6px;
-  padding: 5px 8px 5px 2px;
+  margin: 0;
+  padding: 4px 8px 4px 2px;
+}
+.tree-row .folder-glyph {
+  width: 16px;
+  height: 14px;
+  flex: none;
 }
 .tree-name {
   overflow: hidden;
@@ -318,7 +337,6 @@ textarea { min-height: 64px; resize: vertical; }
   box-shadow: inset 0 0 0 1px var(--line);
 }
 .nav button:hover { color: var(--ink); }
-.nav .spacer { flex: 1; }
 .main { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .toolbar {
   height: 56px;
