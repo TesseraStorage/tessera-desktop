@@ -203,12 +203,9 @@ export function AccountScreen({
         >
           {bytes(account.network_bytes)}
         </ExplainRow>
-        {account.gate.can_upload && (
-          <>
-            <dt>Status</dt>
-            <dd>{accountStatus(account.status, true)}</dd>
-          </>
-        )}
+      </dl>
+      <h2>Details</h2>
+      <dl>
         <dt>{account.username ? "Username" : "Account ID"}</dt>
         <dd className="name-cell">
           <UsernameField
@@ -219,6 +216,12 @@ export function AccountScreen({
             onSaved={onUsername}
           />
         </dd>
+        {account.gate.can_upload && (
+          <>
+            <dt>Status</dt>
+            <dd>{accountStatus(account.status, true)}</dd>
+          </>
+        )}
         <dt>Uploads</dt>
         <dd>{uploadStatus(account.gate.can_upload)}</dd>
         <dt>Downloads</dt>

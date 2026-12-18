@@ -1026,6 +1026,9 @@ textarea { min-height: 64px; resize: vertical; }
   border-radius: 99px;
 }
 .account { max-width: 880px; }
+.account h2 { margin: 22px 0 0; font-size: 1.5em; font-weight: 650; letter-spacing: -0.02em; }
+.account .note { margin: 18px 0 0; }
+.account .actions { margin-top: 16px; }
 .stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
 .stat-grid section {
   border: 1px solid var(--line);
@@ -1066,7 +1069,7 @@ textarea { min-height: 64px; resize: vertical; }
 .map-card .viewer-title { padding: 0 0 8px; }
 .map-card .viewer-title h2 { margin: 0; font-size: 20px; letter-spacing: -0.03em; }
 .pill.finishing { color: var(--ink); text-transform: none; }
-.account dl { display: grid; grid-template-columns: 168px 1fr; gap: 8px 12px; margin: 18px 0; align-items: center; }
+.account dl { display: grid; grid-template-columns: 168px 1fr; gap: 8px 12px; margin: 12px 0 0; align-items: start; }
 .account dt { color: var(--muted); }
 .account dd { margin: 0; min-width: 0; }
 .name-read { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
@@ -1078,7 +1081,6 @@ textarea { min-height: 64px; resize: vertical; }
 .account .name-edit input { width: min(220px, 100%); padding: 4px 8px; min-height: 28px; }
 .account .name-edit input:focus-visible { outline-offset: 0; }
 .name-edit .btn { min-height: 28px; padding: 4px 10px; }
-.name-edit .btn:not(.primary) { background: var(--bg); }
 .name-edit .error { flex-basis: 100%; margin: 0; }
 .account dt.term { display: flex; align-items: center; gap: 4px; }
 .explain { width: 22px; height: 22px; }
