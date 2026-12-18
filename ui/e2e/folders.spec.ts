@@ -22,6 +22,23 @@ test("the sidebar folder tree opens, nests, and stays in step with moves", async
 
   await treeRow(page, "Project files").getByRole("button", { name: "Show nested folders" }).click();
   await expect(page.getByRole("treeitem", { name: "2024", exact: true })).toBeVisible();
+  await expect(treeRow(page, "Project files").getByRole("button", { name: "Hide nested folders" })).toHaveAttribute("aria-expanded", "true");
+  const glyphX = async (name: string) => {
+    const row = name === "Files"
+      ? page.locator(".nav-files")
+      : treeRow(page, name);
+    const box = await row.locator(".folder-glyph").boundingBox();
+    return box?.x ?? 0;
+  };
+  const filesX = await glyphX("Files");
+  const notesX = await glyphX("Notes");
+  const projectX = await glyphX("Project files");
+  const nestedX = await glyphX("2024");
+  expect(Math.abs(notesX - projectX)).toBeLessThan(1);
+  expect(projectX - filesX).toBeGreaterThan(12);
+  expect(Math.abs((nestedX - projectX) - (projectX - filesX))).toBeLessThan(1);
+  const turned = await treeRow(page, "Project files").locator(".tree-disclosure svg").evaluate((node) => getComputedStyle(node).transform);
+  expect(turned).not.toBe("none");
   await page.getByRole("treeitem", { name: "2024", exact: true }).click();
   await expect(page.locator(".crumbs")).toContainText("2024");
   await expect(page.getByRole("button", { name: "client-delivery" })).toBeVisible();

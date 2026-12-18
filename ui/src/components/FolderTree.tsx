@@ -124,26 +124,26 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
       <div key={node.path}>
         <div
           className={`tree-row${active ? " active" : ""}${dropTarget === node.path ? " drop-target" : ""}`}
-          style={{ paddingLeft: depth * 14 }}
+          style={{ paddingLeft: depth * 16 }}
           data-drop-folder={node.path}
           onDragOver={(event) => onDragOver(event, node.path)}
           onDragLeave={(event) => leftRow(event, node.path)}
           onDrop={(event) => onDrop(event, node.path)}
         >
-          {hasChildren ? (
-            <button
-              type="button"
-              className="nav-disclosure"
-              aria-expanded={isOpen}
-              aria-label={isOpen ? "Hide nested folders" : "Show nested folders"}
-              title={isOpen ? `Hide folders inside ${node.name}` : `Show folders inside ${node.name}`}
-              onClick={() => toggle(node.path)}
-            >
-              <ChevronRight size={14} className={isOpen ? "open" : undefined} />
-            </button>
-          ) : (
-            <span className="nav-disclosure spacer" aria-hidden="true" />
-          )}
+          <span className="tree-chevron">
+            {hasChildren ? (
+              <button
+                type="button"
+                className="tree-disclosure"
+                aria-expanded={isOpen}
+                aria-label={isOpen ? "Hide nested folders" : "Show nested folders"}
+                title={isOpen ? `Hide folders inside ${node.name}` : `Show folders inside ${node.name}`}
+                onClick={() => toggle(node.path)}
+              >
+                <ChevronRight size={12} strokeWidth={2.5} />
+              </button>
+            ) : null}
+          </span>
           <button
             type="button"
             role="treeitem"
@@ -165,28 +165,31 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
   return (
     <>
       <div
-        className={`nav-files${atRoot ? " current" : ""}${dropTarget === "" ? " drop-target" : ""}`}
+        className={`tree-row nav-files${atRoot ? " current" : ""}${dropTarget === "" ? " drop-target" : ""}`}
+        style={{ paddingLeft: 0 }}
         data-drop-folder=""
         onDragOver={(event) => onDragOver(event, "")}
         onDragLeave={(event) => leftRow(event, "")}
         onDrop={(event) => onDrop(event, "")}
       >
+        <span className="tree-chevron">
+          <button
+            type="button"
+            className="tree-disclosure"
+            aria-expanded={open}
+            aria-label={open ? "Hide folders" : "Show folders"}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <ChevronRight size={12} strokeWidth={2.5} />
+          </button>
+        </span>
         <button
           type="button"
-          className="nav-disclosure"
-          aria-expanded={open}
-          aria-label={open ? "Hide folders" : "Show folders"}
-          onClick={() => setOpen((value) => !value)}
-        >
-          <ChevronRight size={14} className={open ? "open" : undefined} />
-        </button>
-        <button
-          type="button"
-          className="nav-item"
+          className="nav-item tree-item"
           aria-current={atRoot ? "page" : undefined}
           onClick={() => showFolder("")}
         >
-          <FolderGlyph /> Files
+          <FolderGlyph /> <span className="tree-name">Files</span>
         </button>
       </div>
       {open && (
@@ -199,7 +202,7 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
             if (dest === null) setDropTarget(null);
           }}
         >
-          {roots.map((node) => renderNode(node, 0))}
+          {roots.map((node) => renderNode(node, 1))}
         </div>
       )}
     </>
