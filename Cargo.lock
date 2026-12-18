@@ -4937,7 +4937,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-billing"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4956,7 +4956,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-client"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -4980,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-desktop"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5003,7 +5003,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-model"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "axum",
