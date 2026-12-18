@@ -4,8 +4,9 @@
 //! (with the ALTCHA header), `GET /account`, `POST /credentials`,
 //! `POST /credentials/recovery`, `POST /credentials/activate`,
 //! `POST /credentials/recovery-key`, `POST /auth/recover`,
-//! `POST /auth/dashboard-link`, and `GET /agents/me`. Agent keys are sent as
-//! `Authorization: Bearer`. `GET /agents/me` accepts that same key.
+//! `POST /auth/dashboard-link`, `GET /agents/me`, and `PATCH /agents/me`.
+//! Agent keys are sent as `Authorization: Bearer`. `GET` and `PATCH /agents/me`
+//! accept that same key.
 //! This client does not use the browser session cookie.
 
 mod altcha;
@@ -169,6 +170,28 @@ impl BillingClient {
 
     /// The signed-in account row, including `display_name`.
     /// The same bearer key as [`Self::account`] is sent.
+    /// Replace the signed-in profile name. The body is `{"display_name": ...}`.
+    pub async fn update_display_name(&self, display_name: &str) -> Result<Value, BillingError> {
+        let base = self.clone();
+        let display_name = display_name.to_string();
+        self.retry_op(move || {
+            let client = base.clone();
+            let display_name = display_name.clone();
+            async move {
+                client
+                    .request(
+                        Method::PATCH,
+                        "/agents/me",
+                        Some(json!({ "display_name": display_name })),
+                        true,
+                        None,
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
     pub async fn agent_profile(&self) -> Result<Value, BillingError> {
         let base = self.clone();
         self.retry_op(move || {
@@ -462,6 +485,84 @@ pub fn choose_username(
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayNameError {
+    Empty,
+    TooLong,
+    Unsupported,
+}
+
+impl std::fmt::Display for DisplayNameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "Enter a username.",
+            Self::TooLong => "Use 64 characters or fewer.",
+            Self::Unsupported => "That username can't include a line break or a hidden character.",
+        })
+    }
+}
+
+/// Trim a username and reject an empty name, a name over 64 characters, or a line break.
+pub fn normalize_display_name(raw: &str) -> Result<String, DisplayNameError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(DisplayNameError::Empty);
+    }
+    if name.chars().count() > 64 {
+        return Err(DisplayNameError::TooLong);
+    }
+    if name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(DisplayNameError::Unsupported);
+    }
+    Ok(name.to_string())
+}
+
+/// A sentence for a failed username save. It never includes a status code or a web address.
+pub fn username_rejection(err: &BillingError) -> String {
+    match err {
+        BillingError::Transport(_) => {
+            "Couldn't reach Tessera. Check your internet connection and try again.".into()
+        }
+        BillingError::Decode(_) => "Couldn't save that username. Try again.".into(),
+        BillingError::Status { status, .. } => match *status {
+            422 => "That username isn't valid. Try a different one.".into(),
+            401 => "Sign in again to change your username.".into(),
+            403 => "This account is closed.".into(),
+            408 | 429 | 502 | 503 | 504 => {
+                "Tessera is busy right now. Please try again in a minute.".into()
+            }
+            _ => "Couldn't save that username. Try again.".into(),
+        },
+    }
+}
+
+/// The name to show after this computer saved a username.
+/// `previous` is the name shown before that save. A profile read that still
+/// has `previous` keeps the saved name. A different new profile name wins.
+/// The bool is true when `previous` should be forgotten.
+pub fn username_after_edit(
+    profile_display_name: Option<&str>,
+    remembered: &str,
+    previous: &str,
+    account_ids: &[&str],
+) -> (String, bool) {
+    let Some(saved) = real_display_name(remembered, account_ids) else {
+        return (
+            choose_username(profile_display_name, None, account_ids, remembered),
+            true,
+        );
+    };
+    match profile_display_name.and_then(|name| real_display_name(name, account_ids)) {
+        Some(name) if name == saved => (saved, true),
+        Some(name) if name == previous => (saved, false),
+        None => (saved, false),
+        Some(other) => (other, true),
+    }
+}
+
 fn real_display_name(candidate: &str, account_ids: &[&str]) -> Option<String> {
     let name = candidate.trim();
     if name.is_empty() {
@@ -520,7 +621,7 @@ fn parse_error(status: StatusCode, body: &[u8]) -> BillingError {
 mod tests {
     use super::*;
     use axum::extract::State;
-    use axum::routing::{get, post};
+    use axum::routing::{get, patch, post};
     use axum::{Json, Router};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -759,5 +860,136 @@ mod tests {
         let profile = client.agent_profile().await.unwrap();
         assert_eq!(profile["display_name"], "Ada");
         assert_eq!(seen.auth.lock().unwrap().as_str(), "Bearer tsk_test");
+    }
+
+    #[test]
+    fn display_name_rules_match_the_profile_update() {
+        assert_eq!(normalize_display_name("  Ada  ").unwrap(), "Ada");
+        assert_eq!(
+            normalize_display_name("   ").unwrap_err(),
+            DisplayNameError::Empty
+        );
+        assert_eq!(
+            normalize_display_name(&"a".repeat(65)).unwrap_err(),
+            DisplayNameError::TooLong
+        );
+        assert_eq!(
+            normalize_display_name(&"a".repeat(64))
+                .unwrap()
+                .chars()
+                .count(),
+            64
+        );
+        assert_eq!(
+            normalize_display_name("Ada\nCorp").unwrap_err(),
+            DisplayNameError::Unsupported
+        );
+        assert_eq!(
+            normalize_display_name("Ada\u{2028}Corp").unwrap_err(),
+            DisplayNameError::Unsupported
+        );
+        let rejected = BillingError::Status {
+            status: 422,
+            code: "invalid".into(),
+            body: String::new(),
+        };
+        let message = username_rejection(&rejected);
+        assert!(!message.to_lowercase().contains("http"));
+        assert!(!message.contains("422"));
+        assert_eq!(message, "That username isn't valid. Try a different one.");
+        assert_eq!(
+            username_rejection(&BillingError::Decode("missing display_name".into())),
+            "Couldn't save that username. Try again."
+        );
+        assert_eq!(
+            DisplayNameError::Unsupported.to_string(),
+            "That username can't include a line break or a hidden character."
+        );
+        assert_eq!(
+            username_rejection(&BillingError::Status {
+                status: 401,
+                code: "unauthorized".into(),
+                body: String::new(),
+            }),
+            "Sign in again to change your username."
+        );
+        assert_eq!(
+            username_rejection(&BillingError::Status {
+                status: 403,
+                code: "account_closed".into(),
+                body: String::new(),
+            }),
+            "This account is closed."
+        );
+        let offline = username_rejection(&BillingError::Transport("connection refused".into()));
+        assert!(!offline.contains("connection refused"));
+    }
+
+    #[test]
+    fn a_saved_username_stays_until_the_profile_catches_up() {
+        let ids = ["acct-1"];
+        assert_eq!(
+            username_after_edit(Some("Harbor"), "North", "Harbor", &ids),
+            ("North".into(), false)
+        );
+        assert_eq!(
+            username_after_edit(Some("North"), "North", "Harbor", &ids),
+            ("North".into(), true)
+        );
+        assert_eq!(
+            username_after_edit(Some("West"), "North", "Harbor", &ids),
+            ("West".into(), true)
+        );
+        assert_eq!(
+            username_after_edit(None, "North", "Harbor", &ids),
+            ("North".into(), false)
+        );
+        assert_eq!(
+            username_after_edit(Some("acct-1"), "North", "Harbor", &ids),
+            ("North".into(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn update_display_name_sends_the_bearer_key_and_the_new_name() {
+        let seen = Seen::default();
+        let body = Arc::new(Mutex::new(String::new()));
+        let recorded = body.clone();
+        let app = Router::new()
+            .route(
+                "/agents/me",
+                patch({
+                    let seen = seen.clone();
+                    move |headers: axum::http::HeaderMap, payload: Json<Value>| {
+                        let seen = seen.clone();
+                        let recorded = recorded.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            *seen.auth.lock().unwrap() = auth;
+                            *recorded.lock().unwrap() =
+                                payload["display_name"].as_str().unwrap_or("").to_string();
+                            Json(json!({
+                                "billing_id": "AGNT-abc123",
+                                "display_name": payload["display_name"].as_str().unwrap_or("")
+                            }))
+                        }
+                    }
+                }),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut client = BillingClient::new(format!("http://127.0.0.1:{port}"));
+        client.set_agent_key("tsk_saved");
+        let profile = client.update_display_name("Tessera Corp").await.unwrap();
+        assert_eq!(profile["display_name"], "Tessera Corp");
+        assert_eq!(seen.auth.lock().unwrap().as_str(), "Bearer tsk_saved");
+        assert_eq!(body.lock().unwrap().as_str(), "Tessera Corp");
     }
 }
