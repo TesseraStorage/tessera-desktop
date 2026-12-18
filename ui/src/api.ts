@@ -192,6 +192,13 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
     case "logout":
       signedIn = false;
       return { kind: "signed_out" } as T;
+    case "update_username": {
+      const name = String(args?.name ?? "").trim();
+      if (!name) throw new Error("Enter a username.");
+      if ([...name].length > 64) throw new Error("Use 64 characters or fewer.");
+      username = name;
+      return name as T;
+    }
     case "account":
       if (funded) {
         return {

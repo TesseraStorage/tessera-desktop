@@ -53,5 +53,7 @@ describe("mergeAccount", () => {
     expect(mergeAccount(previous, account({ username: "Newer Name" })).username).toBe("Newer Name");
     expect(mergeAccount(previous, account({ billing_id: "other", username: "" })).username).toBe("");
     expect(mergeAccount(null, next).username).toBe("");
+    expect(mergeAccount(previous, account({ username: "Old Name" }), true).username).toBe("Tessera Corp");
+    expect(mergeAccount(previous, account({ billing_id: "other", username: "Other" }), true).username).toBe("Other");
   });
 });

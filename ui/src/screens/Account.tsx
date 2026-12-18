@@ -1,8 +1,10 @@
-import { Info } from "lucide-react";
+import { useEffect, useReducer, useRef } from "react";
+import { Info, Pencil } from "lucide-react";
 import { invoke } from "../api";
 import { ExplainRow } from "../components/Explain";
 import { formatBytes, formatDaysLeft, formatDaysLeftNote, formatUsd } from "../format";
 import type { Account } from "../types";
+import { reduceUsernameEdit, usernameEdit, usernameSaveError } from "../username";
 import { accountStatus, plainGateBanner } from "../words";
 
 function mentionsGoodStanding(text: string): boolean {
@@ -26,12 +28,14 @@ export function showGoodStandingNote(account: Account): boolean {
   );
 }
 
-/** A later account read with no name keeps the name already on screen. */
-export function mergeAccount(previous: Account | null, next: Account): Account {
+/** A later account read with no name keeps the name already on screen.
+ * A read that started before a username save also keeps the name just saved. */
+export function mergeAccount(previous: Account | null, next: Account, keepSaved = false): Account {
   const known = previous?.username?.trim() ?? "";
   const incoming = next.username?.trim() ?? "";
-  if (incoming || !known) return next;
-  if (previous?.billing_id && next.billing_id && previous.billing_id !== next.billing_id) return next;
+  const sameAccount = !previous?.billing_id || !next.billing_id || previous.billing_id === next.billing_id;
+  if (keepSaved && known && sameAccount) return { ...next, username: known };
+  if (incoming || !known || !sameAccount) return next;
   return { ...next, username: known };
 }
 
@@ -55,18 +59,101 @@ function bytes(value: number | null | undefined): string {
   return formatBytes(value);
 }
 
+function UsernameField({
+  billingId,
+  shown,
+  draft,
+  onSaved,
+}: {
+  billingId: string;
+  shown: string;
+  draft: string;
+  onSaved: (name: string, billingId: string) => void;
+}) {
+  const [edit, dispatch] = useReducer(reduceUsernameEdit, undefined, usernameEdit);
+  const field = useRef<HTMLInputElement>(null);
+  const saving = useRef(false);
+
+  useEffect(() => {
+    if (edit.open) field.current?.focus();
+  }, [edit.open]);
+
+  async function save() {
+    const next = reduceUsernameEdit(edit, { type: "save" });
+    if (!next.saving || saving.current) {
+      if (!next.saving) dispatch({ type: "save" });
+      return;
+    }
+    saving.current = true;
+    const savedFor = billingId;
+    dispatch({ type: "save" });
+    try {
+      const saved = await invoke<string>("update_username", { name: edit.draft });
+      onSaved(saved, savedFor);
+      dispatch({ type: "saved" });
+    } catch (err) {
+      dispatch({ type: "failed", message: usernameSaveError(err) });
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  if (!edit.open) {
+    return (
+      <span className="name-read">
+        <span>{shown}</span>
+        <button type="button" className="icon-btn name-edit-btn" aria-label="Edit username" title="Edit username" onClick={() => dispatch({ type: "start", current: draft })}>
+          <Pencil size={14} aria-hidden="true" />
+        </button>
+      </span>
+    );
+  }
+
+  return (
+    <form
+      className="name-edit"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !edit.saving) {
+          event.preventDefault();
+          dispatch({ type: "cancel" });
+        }
+      }}
+    >
+      <input
+        ref={field}
+        type="text"
+        aria-label="Username"
+        aria-invalid={edit.error ? true : undefined}
+        maxLength={64}
+        value={edit.draft}
+        disabled={edit.saving}
+        onChange={(event) => dispatch({ type: "type", value: event.target.value })}
+      />
+      <button className="btn primary" type="submit" disabled={edit.saving}>Save</button>
+      <button className="btn" type="button" disabled={edit.saving} onClick={() => dispatch({ type: "cancel" })}>Cancel</button>
+      {edit.error && <p className="error">{edit.error}</p>}
+    </form>
+  );
+}
+
 export function AccountScreen({
   account,
   version,
   updates,
   onRefresh,
   onCheckUpdates,
+  onUsername,
 }: {
   account: Account;
   version: string;
   updates: boolean;
   onRefresh: () => void;
   onCheckUpdates: () => void;
+  onUsername: (name: string, billingId: string) => void;
 }) {
   const daily = formatUsd(account.storage_daily_usd);
   const broke = !balanceAboveZero(account.balance_display);
@@ -123,7 +210,15 @@ export function AccountScreen({
           </>
         )}
         <dt>{account.username ? "Username" : "Account ID"}</dt>
-        <dd>{account.username || account.billing_id || "—"}</dd>
+        <dd className="name-cell">
+          <UsernameField
+            key={account.billing_id || "account"}
+            billingId={account.billing_id}
+            shown={account.username || account.billing_id || "—"}
+            draft={account.username ?? ""}
+            onSaved={onUsername}
+          />
+        </dd>
         <dt>Uploads</dt>
         <dd>{uploadStatus(account.gate.can_upload)}</dd>
         <dt>Downloads</dt>

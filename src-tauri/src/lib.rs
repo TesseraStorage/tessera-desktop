@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use tessera_billing::{choose_username, BillingClient, ACCOUNT_PAGE};
+use tessera_billing::{
+    choose_username, normalize_display_name, username_after_edit, username_rejection,
+    BillingClient, ACCOUNT_PAGE,
+};
 use tessera_client::{
     clear_keychain_within, connect_sdk_until, jpeg_from_image, jpeg_from_video,
     load_keychain_within, login_with_phrase, save_keychain_within, signup, SavedSession, SdkStore,
@@ -41,6 +44,9 @@ struct Desktop {
     ffmpeg: Mutex<Option<PathBuf>>,
     /// Name chosen at signup on this computer. Another computer reads the name from the account profile.
     display_name: Mutex<String>,
+    /// The name this computer showed before the latest username save.
+    /// A profile read that still has this older name does not replace the save.
+    name_replaced: Mutex<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -198,6 +204,7 @@ impl Desktop {
             stream: Mutex::new(None),
             ffmpeg: Mutex::new(find_ffmpeg()),
             display_name: Mutex::new(String::new()),
+            name_replaced: Mutex::new(None),
         })
     }
 
@@ -342,6 +349,7 @@ impl Desktop {
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         *self.display_name.lock().unwrap_or_else(|e| e.into_inner()) = saved.display_name.clone();
+        *self.name_replaced.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -361,6 +369,7 @@ impl Desktop {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.name_replaced.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -544,15 +553,7 @@ fn username_for(
     profile: Option<&serde_json::Value>,
     state: &Desktop,
 ) -> String {
-    let signed_in = match state
-        .session
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .phase()
-    {
-        tessera_model::Phase::SignedIn { account_id, .. } => account_id.clone(),
-        _ => String::new(),
-    };
+    let signed_in = signed_in_account(state);
     let billing_id = json_text(account, "billing_id");
     let profile_id = profile
         .map(|value| json_text(value, "billing_id"))
@@ -574,12 +575,29 @@ fn username_for(
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone();
-    let resolved = choose_username(
-        profile_name,
-        account.get("name").and_then(|item| item.as_str()),
-        &ids,
-        &remembered,
-    );
+    let previous = state
+        .name_replaced
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let (resolved, clear_previous) = match previous.as_deref() {
+        Some(previous) => username_after_edit(profile_name, &remembered, previous, &ids),
+        None => (
+            choose_username(
+                profile_name,
+                account.get("name").and_then(|item| item.as_str()),
+                &ids,
+                &remembered,
+            ),
+            false,
+        ),
+    };
+    if clear_previous {
+        *state
+            .name_replaced
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+    }
     if profile_name
         .is_some_and(|name| choose_username(Some(name), None, &ids, "").as_str() == resolved)
         && resolved != remembered
@@ -595,6 +613,70 @@ fn username_for(
         return choose_username(None, None, &ids, &again);
     }
     resolved
+}
+
+fn signed_in_account(state: &Desktop) -> String {
+    match state
+        .session
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .phase()
+    {
+        tessera_model::Phase::SignedIn { account_id, .. } => account_id.clone(),
+        _ => String::new(),
+    }
+}
+
+#[tauri::command]
+async fn update_username(state: State<'_, Desktop>, name: String) -> Result<String, String> {
+    state.restore_if_needed().await?;
+    let trimmed = normalize_display_name(&name).map_err(|err| err.to_string())?;
+    let account_at_start = signed_in_account(&state);
+    let billing = state
+        .billing
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let value = billing
+        .update_display_name(&trimmed)
+        .await
+        .map_err(|err| username_rejection(&err))?;
+    let returned = value
+        .get("display_name")
+        .and_then(|item| item.as_str())
+        .unwrap_or(trimmed.as_str());
+    let saved = normalize_display_name(returned).unwrap_or(trimmed);
+    let account_now = signed_in_account(&state);
+    // A save that finishes after sign-out or an account switch must not
+    // write this name onto the account that is signed in now.
+    if !account_at_start.is_empty() && account_at_start == account_now {
+        if let Some(name) = cached_username(&saved, &account_now) {
+            let previous = state
+                .display_name
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            remember_display_name(&state, &account_now, &name);
+            if previous != name {
+                *state
+                    .name_replaced
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(previous);
+            }
+        }
+    }
+    Ok(saved)
+}
+
+/// A saved name is kept on this computer only when it is a real name.
+/// The account id, which the service stores when no name is set, is not cached.
+fn cached_username(saved: &str, account_id: &str) -> Option<String> {
+    let name = choose_username(Some(saved), None, &[account_id], "");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn remember_display_name(state: &Desktop, account_id: &str, name: &str) {
@@ -1675,6 +1757,7 @@ pub fn run() {
             login,
             logout,
             account,
+            update_username,
             browse,
             folder_paths,
             library_total,
@@ -1711,6 +1794,18 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tessera");
+}
+
+#[cfg(test)]
+mod username_tests {
+    use super::cached_username;
+
+    #[test]
+    fn a_saved_name_is_cached_and_the_account_id_is_not() {
+        assert_eq!(cached_username("  Ada  ", "acct-1").as_deref(), Some("Ada"));
+        assert_eq!(cached_username("acct-1", "acct-1"), None);
+        assert_eq!(cached_username("   ", "acct-1"), None);
+    }
 }
 
 #[cfg(test)]

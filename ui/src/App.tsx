@@ -66,16 +66,23 @@ export function App() {
   const [updates, setUpdates] = useState(false);
   const [offer, setOffer] = useState<{ current: string; latest: string } | null>(null);
   const dismissedUpdate = useRef(false);
+  const nameSave = useRef(0);
+  const signedInNow = useRef("");
+  const accountBilling = useRef("");
 
   const refreshAccount = useCallback(async () => {
+    const started = nameSave.current;
     try {
       const next = await account();
-      let shown = next;
+      let shownAccount = next;
       setAcct((current) => {
-        shown = mergeAccount(current, next);
-        return shown;
+        const signedIn = signedInNow.current;
+        if (!signedIn) return current;
+        if (next.billing_id && next.billing_id !== signedIn) return current;
+        shownAccount = mergeAccount(current, next, nameSave.current !== started);
+        return shownAccount;
       });
-      return shown;
+      return shownAccount;
     } catch (err) {
       setNotice(shown(err));
       return null;
@@ -127,7 +134,10 @@ export function App() {
   }, [settings.theme]);
 
   const signedInId = phase?.kind === "signed_in" ? phase.account_id : "";
+  signedInNow.current = signedInId;
+  accountBilling.current = acct?.billing_id ?? "";
   useEffect(() => {
+    nameSave.current = 0;
     setAcct((current) => {
       if (!signedInId) return null;
       if (current?.billing_id && current.billing_id !== signedInId) return null;
@@ -225,6 +235,13 @@ export function App() {
             updates={updates}
             onRefresh={refreshAccount}
             onCheckUpdates={() => void lookForUpdate()}
+            onUsername={(name, billingId) => {
+              if (accountBilling.current !== billingId) return;
+              nameSave.current += 1;
+              setAcct((current) =>
+                current && current.billing_id === billingId ? { ...current, username: name } : current,
+              );
+            }}
           />
         )}
         {view === "settings" && (
