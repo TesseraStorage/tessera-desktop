@@ -4,7 +4,7 @@
 //! Older ones are earlier versions. That is the CLI rule, and it is what a
 //! later sync loop will compare against `local_path`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,36 @@ fn subtree_sizes(files: &[ObjectRecord]) -> HashMap<String, i64> {
         }
     }
     sizes
+}
+
+/// Every folder the window can show, including parents that only exist because a file is inside them.
+pub fn folder_paths(objects: &[ObjectRecord]) -> Vec<String> {
+    let mut paths = HashSet::new();
+    for object in objects
+        .iter()
+        .filter(|object| object.kind == ObjectKind::Folder && desktop_visible(&object.logical_path))
+    {
+        remember_folder(&mut paths, &object.logical_path);
+    }
+    for file in current_files(objects) {
+        if let Some((dir, _)) = file.logical_path.rsplit_once('/') {
+            remember_folder(&mut paths, dir);
+        }
+    }
+    let mut out: Vec<_> = paths.into_iter().filter(|path| !path.is_empty()).collect();
+    out.sort();
+    out
+}
+
+fn remember_folder(paths: &mut HashSet<String>, path: &str) {
+    let mut acc = String::new();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        paths.insert(acc.clone());
+    }
 }
 
 pub fn browse(
@@ -510,6 +540,28 @@ mod tests {
         assert_eq!(versions[0].object_id, "a");
         assert_eq!(trash_entries(&rows).len(), 1);
         assert_eq!(rows.iter().find(|r| r.object_id == "b").unwrap().version, 2);
+    }
+
+    #[test]
+    fn folder_paths_include_nested_and_empty_folders() {
+        let rows = vec![
+            obj("a", "notes/a.txt", "2026-01-01T00:00:00Z"),
+            obj("b", "notes/sub/b.txt", "2026-01-02T00:00:00Z"),
+            obj(
+                "m",
+                ".tessera-folders/v1/albums/vacation",
+                "2026-04-01T00:00:00Z",
+            ),
+        ];
+        assert_eq!(
+            folder_paths(&rows),
+            vec![
+                "albums".to_string(),
+                "albums/vacation".to_string(),
+                "notes".to_string(),
+                "notes/sub".to_string(),
+            ]
+        );
     }
 
     #[test]

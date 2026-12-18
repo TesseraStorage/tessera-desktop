@@ -123,13 +123,23 @@ if (e2e && typeof sessionStorage !== "undefined") {
 
 const DEEP = ["Project files", "2024", "client-delivery", "final-masters", "reels"];
 
-function deepEntries(prefix: string): Entry[] {
-  const parts = prefix.split("/");
-  const index = DEEP.indexOf(parts[parts.length - 1] ?? "");
-  if (index >= 0 && index < DEEP.length - 1 && parts.length === index + 1) {
-    const name = DEEP[index + 1];
+function parentOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash === -1 ? "" : path.slice(0, slash);
+}
+
+function baseOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash === -1 ? path : path.slice(slash + 1);
+}
+
+function staticCatalog(): Entry[] {
+  const rows: Entry[] = sample.map((entry) => ({ ...entry }));
+  let prefix = DEEP[0];
+  for (let index = 1; index < DEEP.length; index += 1) {
+    const name = DEEP[index];
     const path = `${prefix}/${name}`;
-    return [{
+    rows.push({
       name,
       path,
       entry_kind: "folder",
@@ -137,21 +147,32 @@ function deepEntries(prefix: string): Entry[] {
       updated: "2026-12-11T12:43:00Z",
       version: 0,
       media: "other",
-    }];
+    });
+    prefix = path;
   }
-  if (prefix === DEEP.join("/")) {
-    return [{
-      name: "clip.mp4",
-      path: `${prefix}/clip.mp4`,
-      entry_kind: "file",
-      size: 48_000_000,
-      updated: "2026-12-11T12:48:00Z",
-      object_id: "vid",
-      version: 1,
-      media: "video_native",
-    }];
-  }
-  return [];
+  rows.push({
+    name: "clip.mp4",
+    path: `${DEEP.join("/")}/clip.mp4`,
+    entry_kind: "file",
+    size: 48_000_000,
+    updated: "2026-12-11T12:48:00Z",
+    object_id: "vid",
+    version: 1,
+    media: "video_native",
+  });
+  return rows;
+}
+
+let catalog: Entry[] | null = null;
+let removed: Entry[] = [];
+
+function library(): Entry[] {
+  if (!catalog) catalog = staticCatalog();
+  return catalog;
+}
+
+function trashId(entry: Entry): string {
+  return entry.object_id || `trash-${entry.path}`;
 }
 
 const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
@@ -226,8 +247,65 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
           media: "other" as const,
         })) as T;
       }
-      if (prefix.startsWith("Project files")) return deepEntries(prefix) as T;
-      return sample as T;
+      return library().filter((entry) => parentOf(entry.path) === prefix) as T;
+    }
+    case "folder_paths": {
+      if (manyCount > 0) {
+        return Array.from({ length: manyCount }, (_, index) => `item-${index + 1}`) as T;
+      }
+      const paths = new Set<string>();
+      for (const entry of library()) {
+        if (entry.entry_kind !== "folder" || !entry.path) continue;
+        const parts = entry.path.split("/").filter(Boolean);
+        let acc = "";
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          paths.add(acc);
+        }
+      }
+      return [...paths].sort((a, b) => a.localeCompare(b)) as T;
+    }
+    case "create_folder": {
+      const parent = String(args?.parent ?? "").replace(/\/+$/, "");
+      const name = String(args?.name ?? "").trim();
+      if (name) {
+        library().push({
+          name,
+          path: parent ? `${parent}/${name}` : name,
+          entry_kind: "folder",
+          size: 0,
+          updated: "2026-12-18T12:00:00Z",
+          version: 0,
+          media: "other",
+        });
+      }
+      return undefined as T;
+    }
+    case "move_into": {
+      const paths = (args?.paths as string[] | undefined) ?? [];
+      const dest = String(args?.dest ?? "").replace(/\/+$/, "");
+      const all = library();
+      for (const from of paths) {
+        const target = dest ? `${dest}/${baseOf(from)}` : baseOf(from);
+        for (const entry of all) {
+          if (entry.path === from || entry.path.startsWith(`${from}/`)) {
+            entry.path = `${target}${entry.path.slice(from.length)}`;
+            entry.name = baseOf(entry.path);
+          }
+        }
+      }
+      return { failed: [], done: paths.length, total: paths.length } as T;
+    }
+    case "trash_paths": {
+      const paths = [
+        ...((args?.paths as string[] | undefined) ?? []),
+        ...((args?.folders as string[] | undefined) ?? []),
+      ];
+      const all = library();
+      const gone = all.filter((entry) => paths.some((path) => entry.path === path || entry.path.startsWith(`${path}/`)));
+      removed.push(...gone);
+      catalog = all.filter((entry) => !gone.includes(entry));
+      return { failed: [], done: paths.length, total: paths.length } as T;
     }
     case "library_total":
       return 84_000_000 as T;
@@ -347,8 +425,20 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
     }
     case "versions":
       return [] as T;
-    case "trash_delete":
+    case "trash_delete": {
+      const id = String(args?.objectId ?? "");
+      removed = removed.filter((entry) => trashId(entry) !== id);
       return undefined as T;
+    }
+    case "trash_restore": {
+      const id = String(args?.objectId ?? "");
+      const index = removed.findIndex((entry) => trashId(entry) === id);
+      if (index >= 0) {
+        const [entry] = removed.splice(index, 1);
+        library().push(entry);
+      }
+      return undefined as T;
+    }
     case "trash_list":
       return [
         {
@@ -361,20 +451,21 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
           version: 1,
           media: "other",
         },
+        ...removed.map((entry) => ({ ...entry, object_id: trashId(entry) })),
       ] as T;
     case "open_topup":
     case "open_dashboard":
     case "open_release":
       return undefined as T;
     case "app_info":
-      return { version: "1.0.0", updates: !appStore } as T;
+      return { version: "1.0.1", updates: !appStore } as T;
     case "check_update":
       if (updateFailed) throw new Error("Couldn't check for updates right now. Try again later.");
-      if (appStore) return { enabled: false, current: "1.0.0", latest: "", available: false } as T;
+      if (appStore) return { enabled: false, current: "1.0.1", latest: "", available: false } as T;
       if (fakeLatest) {
-        return { enabled: true, current: "1.0.0", latest: fakeLatest, available: fakeLatest !== "1.0.0" } as T;
+        return { enabled: true, current: "1.0.1", latest: fakeLatest, available: fakeLatest !== "1.0.1" } as T;
       }
-      return { enabled: true, current: "1.0.0", latest: "1.0.0", available: false } as T;
+      return { enabled: true, current: "1.0.1", latest: "1.0.1", available: false } as T;
     default:
       return undefined as T;
   }

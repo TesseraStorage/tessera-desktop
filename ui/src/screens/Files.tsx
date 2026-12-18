@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
 import { ChevronDown, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
 import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
+import { beginInternalDrag, endInternalDrag, INTERNAL_DRAG, MOVE_EVENT, readDragPaths } from "../drag";
+import { FolderGlyph } from "../components/FolderGlyph";
+import { currentFolder, libraryChanged, openFolder, watchFolder } from "../library";
 import { Overlay } from "../components/Overlay";
 import { holdWindowFullscreen } from "../fullscreen";
-import { listFolders } from "../folders";
+import { foldersAboveFiles, listFolders, prefixAfterMove, prefixAfterRemoval } from "../folders";
 import { activityLabel, mergeBack, moveResult, plainNotice, trashResult, withoutPaths, type BulkReport } from "../bulk";
 import { AnchoredMenu } from "../components/AnchoredMenu";
 import { Choice } from "../components/Choice";
@@ -23,8 +26,6 @@ function detailsShown(settings: Settings): boolean {
   return settings.details !== false;
 }
 
-const INTERNAL_DRAG = "application/x-tessera-paths";
-
 export function FilesScreen({ account, settings, onSettings, onNotice, onAccountRefresh }: {
   account: Account | null;
   settings: Settings;
@@ -32,7 +33,9 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   onNotice: (message: string) => void;
   onAccountRefresh: () => Promise<Account | null>;
 }) {
-  const [prefix, setPrefix] = useState("");
+  const [prefix, setPrefixState] = useState(currentFolder);
+  const setPrefix = useCallback((next: string) => openFolder(next), []);
+  useEffect(() => watchFolder(() => setPrefixState(currentFolder())), []);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("name");
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -69,7 +72,8 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     try {
       const next = await browse(prefix, query, sort);
       const hidden = pendingHide.current;
-      setEntries(hidden.size ? next.filter((entry) => !hidden.has(entry.path)) : next);
+      const visible = hidden.size ? next.filter((entry) => !hidden.has(entry.path)) : next;
+      setEntries(foldersAboveFiles(visible));
       setError(null);
     } catch (err) {
       setError(shown(err));
@@ -77,6 +81,17 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }, [prefix, query, sort]);
 
   useEffect(() => { load(); }, [load]);
+
+  const moveToRef = useRef<(paths: string[], dest: string) => void>(() => undefined);
+  useEffect(() => {
+    const onMove = (event: Event) => {
+      const detail = (event as CustomEvent<{ paths: string[]; dest: string }>).detail;
+      if (!detail?.paths?.length) return;
+      moveToRef.current(detail.paths, detail.dest);
+    };
+    window.addEventListener(MOVE_EVENT, onMove);
+    return () => window.removeEventListener(MOVE_EVENT, onMove);
+  }, []);
 
   const loadRef = useRef(load);
   loadRef.current = load;
@@ -90,6 +105,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       setSyncing(false);
     }
     await loadRef.current();
+    libraryChanged();
   }, []);
 
   useEffect(() => {
@@ -180,6 +196,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           const failed = next.filter((job) => job.status === "failed" && current.some((prev) => prev.id === job.id && prev.status !== "failed"));
           if (finished.length) {
             load();
+            libraryChanged();
             onNotice(finished.length === 1 ? "Transfer finished" : `${finished.length} transfers finished`);
           }
           if (failed.length) {
@@ -328,8 +345,8 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     call: () => Promise<BulkReport | null | undefined>,
     notice: (failed: number, total: number) => string,
     thrown: string,
-  ) {
-    if (busy.current || paths.length === 0) return;
+  ): Promise<string[] | null> {
+    if (busy.current || paths.length === 0) return null;
     busy.current = true;
     const snapshot = entries ?? [];
     const chosen = snapshot.filter((entry) => paths.includes(entry.path));
@@ -350,15 +367,18 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       if (failed.length) setEntries((current) => mergeBack(current ?? [], chosen, failed));
       await load();
       onNotice(notice(failed.length, chosen.length || paths.length));
+      return failed;
     } catch (err) {
       for (const path of paths) pendingHide.current.delete(path);
       setEntries((current) => mergeBack(current ?? [], chosen, paths));
       onNotice(plainNotice(shown(err), thrown));
       await load();
+      return null;
     } finally {
       stop();
       setActivity(null);
       busy.current = false;
+      libraryChanged();
     }
   }
 
@@ -368,7 +388,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     const folders = chosen.filter((entry) => entry.entry_kind === "folder").map((entry) => entry.path);
     const files = chosen.filter((entry) => entry.entry_kind !== "folder").map((entry) => entry.path);
     const total = chosen.length;
-    await runBulk(
+    const failed = await runBulk(
       chosen.map((entry) => entry.path),
       "Moving to Trash",
       "discard-progress",
@@ -376,6 +396,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       trashResult,
       trashResult(total, total),
     );
+    if (!failed) return;
+    const removed = [...files, ...folders].filter((path) => !failed.includes(path));
+    const next = prefixAfterRemoval(prefixRef.current, removed);
+    if (next !== prefixRef.current) setPrefix(next);
   }
 
   async function createFolder(event: FormEvent) {
@@ -385,6 +409,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       setNaming(false);
       setFolderName("");
       await load();
+      libraryChanged();
     } catch (err) {
       onNotice(shown(err));
     }
@@ -452,12 +477,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     internalDrag.current = true;
     const paths = selected.includes(path) ? selected : [path];
     if (!selected.includes(path)) setSelected(paths);
+    beginInternalDrag(paths);
     event.dataTransfer.setData(INTERNAL_DRAG, JSON.stringify(paths));
     event.dataTransfer.effectAllowed = "move";
   }
 
   function onItemDragEnd() {
     internalDrag.current = false;
+    endInternalDrag();
     setDropTarget(null);
     setDropping(false);
   }
@@ -479,7 +506,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
 
   async function moveTo(paths: string[], dest: string) {
     const movingPaths = paths.filter((path) => path !== dest && !dest.startsWith(`${path}/`));
-    await runBulk(
+    const failed = await runBulk(
       movingPaths,
       "Moving",
       "move-progress",
@@ -487,17 +514,20 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       moveResult,
       "Couldn't move those items. Try again.",
     );
+    if (!failed) return;
+    const moved = movingPaths.filter((path) => !failed.includes(path));
+    const next = prefixAfterMove(prefixRef.current, moved, dest);
+    if (next !== prefixRef.current) setPrefix(next);
   }
 
+  moveToRef.current = (paths, dest) => {
+    void moveTo(paths, dest);
+  };
+
   function readInternalPaths(event: DragEvent, fallback: string) {
-    const raw = event.dataTransfer.getData(INTERNAL_DRAG);
-    if (!raw) return selected.includes(fallback) ? selected : [fallback];
-    try {
-      const parsed = JSON.parse(raw) as string[];
-      return parsed.length ? parsed : [fallback];
-    } catch {
-      return [fallback];
-    }
+    const parsed = readDragPaths(event.dataTransfer.getData(INTERNAL_DRAG));
+    if (parsed.length > 0) return parsed;
+    return selected.includes(fallback) ? selected : [fallback];
   }
 
   const crumbs = prefix ? prefix.split("/") : [];
@@ -693,7 +723,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             {entries?.map((entry) => (
               <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
                 <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
-                <div className="thumb">
+                <div className={entry.entry_kind === "folder" ? "thumb folder-mark" : "thumb"}>
                   {entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}
                   {(entry.media === "video_native" || entry.media === "video_remux") && (
                     <span className="play-badge" role="img" aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }}><Play size={16} /></span>
@@ -711,7 +741,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             {entries?.map((entry) => (
               <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onKeyDown={(event) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
                 <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
-                <span className="list-thumb">{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
+                <span className={entry.entry_kind === "folder" ? "list-thumb folder-mark" : "list-thumb"}>{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
                 <strong>{entry.name}</strong>
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)}</span>
                 <span className="meta when">{formatWhen(entry.updated)}</span>
@@ -757,7 +787,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           )}
           {selectedEntry && (
             <>
-          <div className="inspector-preview">
+          <div className={selectedEntry.entry_kind === "folder" ? "inspector-preview folder-mark" : "inspector-preview"}>
             {selectedEntry.sha256 && thumbs[selectedEntry.sha256] ? <img src={thumbs[selectedEntry.sha256]} alt="" /> : <Glyph entry={selectedEntry} />}
           </div>
           <h2>{selectedEntry.name}</h2>
@@ -862,13 +892,7 @@ function typeLabel(entry: Entry): string {
 }
 
 function Glyph({ entry }: { entry: Entry }) {
-  if (entry.entry_kind === "folder") {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M3.5 7.2A2.2 2.2 0 0 1 5.7 5h3.2l1.7 1.8h7.7a2.2 2.2 0 0 1 2.2 2.2v8.3a2.2 2.2 0 0 1-2.2 2.2H5.7a2.2 2.2 0 0 1-2.2-2.2V7.2Z" />
-      </svg>
-    );
-  }
+  if (entry.entry_kind === "folder") return <FolderGlyph />;
   if (entry.media === "image") {
     return (
       <svg viewBox="0 0 24 24" aria-hidden="true">

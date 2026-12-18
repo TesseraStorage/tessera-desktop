@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use tessera_billing::{BillingClient, ACCOUNT_PAGE};
+use tessera_billing::{choose_username, BillingClient, ACCOUNT_PAGE};
 use tessera_client::{
     clear_keychain_within, connect_sdk_until, jpeg_from_image, jpeg_from_video,
     load_keychain_within, login_with_phrase, save_keychain_within, signup, SavedSession, SdkStore,
@@ -39,7 +39,7 @@ struct Desktop {
     session: Mutex<Session>,
     stream: Mutex<Option<Arc<StreamServer>>>,
     ffmpeg: Mutex<Option<PathBuf>>,
-    /// Name chosen at signup on this computer. The account service does not offer a later change.
+    /// Name chosen at signup on this computer. Another computer reads the name from the account profile.
     display_name: Mutex<String>,
 }
 
@@ -357,7 +357,10 @@ impl Desktop {
             stream.stop();
         }
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.display_name.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.display_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -489,7 +492,11 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let value = billing.account().await.map_err(ui_err)?;
+    let account_call = billing.clone();
+    let profile_call = billing.clone();
+    let (value, profile) = tokio::join!(account_call.account(), profile_call.agent_profile());
+    let value = value.map_err(ui_err)?;
+    let profile = profile.ok();
     let gate = gate_from_account(&value);
     if let Ok(engine) = state.engine() {
         engine.set_gate(gate.clone());
@@ -518,27 +525,60 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
             .and_then(|v| v.as_str())
             .filter(|sentence| !sentence.trim().is_empty())
             .map(str::to_string),
-        username: account_username(&value, &state),
+        username: username_for(&value, profile.as_ref(), &state),
     })
 }
 
-/// The name sent at signup. The account read wins when it includes one.
-/// There is no later call to set a name, so a missing name stays the account id.
-fn account_username(value: &serde_json::Value, state: &Desktop) -> String {
-    let from_server = value
-        .get("name")
+fn json_text(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
         .and_then(|item| item.as_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
-    from_server.unwrap_or_else(|| {
-        state
-            .display_name
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .trim()
-            .to_string()
-    })
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Profile `display_name` wins. The account id stored when no name was set is ignored.
+fn username_for(
+    account: &serde_json::Value,
+    profile: Option<&serde_json::Value>,
+    state: &Desktop,
+) -> String {
+    let local = state
+        .display_name
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let signed_in = match state
+        .session
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .phase()
+    {
+        tessera_model::Phase::SignedIn { account_id, .. } => account_id.clone(),
+        _ => String::new(),
+    };
+    let billing_id = json_text(account, "billing_id");
+    let profile_id = profile
+        .map(|value| json_text(value, "billing_id"))
+        .unwrap_or_default();
+    let profile_account = profile
+        .map(|value| json_text(value, "account_id"))
+        .unwrap_or_default();
+    let ids = [
+        billing_id.as_str(),
+        profile_id.as_str(),
+        profile_account.as_str(),
+        signed_in.as_str(),
+    ];
+    choose_username(
+        profile
+            .and_then(|value| value.get("display_name"))
+            .and_then(|item| item.as_str()),
+        account.get("name").and_then(|item| item.as_str()),
+        &ids,
+        &local,
+    )
 }
 
 #[tauri::command]
@@ -621,6 +661,11 @@ async fn browse(
         &query,
         sort,
     ))
+}
+
+#[tauri::command]
+fn folder_paths(state: State<Desktop>) -> Result<Vec<String>, String> {
+    Ok(catalog::folder_paths(&state.db.objects().map_err(ui_err)?))
 }
 
 #[tauri::command]
@@ -1590,6 +1635,7 @@ pub fn run() {
             logout,
             account,
             browse,
+            folder_paths,
             library_total,
             upload_places,
             refresh,
