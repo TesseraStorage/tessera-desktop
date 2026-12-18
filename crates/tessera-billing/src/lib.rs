@@ -3,8 +3,9 @@
 //! The calls match `tessera-cli` `billing.go` and `seedlogin.go`: `POST /agents`
 //! (with the ALTCHA header), `GET /account`, `POST /credentials`,
 //! `POST /credentials/recovery`, `POST /credentials/activate`,
-//! `POST /credentials/recovery-key`, `POST /auth/recover`, and
-//! `POST /auth/dashboard-link`. Agent keys are sent as `Authorization: Bearer`.
+//! `POST /credentials/recovery-key`, `POST /auth/recover`,
+//! `POST /auth/dashboard-link`, and `GET /agents/me`. Agent keys are sent as
+//! `Authorization: Bearer`. `GET /agents/me` accepts that same key.
 //! This client does not use the browser session cookie.
 
 mod altcha;
@@ -164,6 +165,21 @@ impl BillingClient {
         let account_id = string_field(&value, "account_id")?;
         let api_key = string_field(&value, "api_key")?;
         Ok((account_id, api_key))
+    }
+
+    /// The signed-in account row, including `display_name`.
+    /// The same bearer key as [`Self::account`] is sent.
+    pub async fn agent_profile(&self) -> Result<Value, BillingError> {
+        let base = self.clone();
+        self.retry_op(move || {
+            let client = base.clone();
+            async move {
+                client
+                    .request(Method::GET, "/agents/me", None, true, None)
+                    .await
+            }
+        })
+        .await
     }
 
     pub async fn account(&self) -> Result<Value, BillingError> {
@@ -427,6 +443,41 @@ fn origin_of(base: &str) -> Option<String> {
     Some(format!("{}://{}", url.scheme(), url.host_str()?))
 }
 
+/// Name shown as Username. An empty name, or the account id stored when no
+/// name was chosen, is not a real name.
+pub fn choose_username(
+    profile_display_name: Option<&str>,
+    account_name: Option<&str>,
+    account_ids: &[&str],
+    local_name: &str,
+) -> String {
+    for candidate in [profile_display_name, account_name, Some(local_name)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = real_display_name(candidate, account_ids) {
+            return name;
+        }
+    }
+    String::new()
+}
+
+fn real_display_name(candidate: &str, account_ids: &[&str]) -> Option<String> {
+    let name = candidate.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let placeholder = account_ids.iter().any(|id| {
+        let id = id.trim();
+        !id.is_empty() && name.eq_ignore_ascii_case(id)
+    });
+    if placeholder {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 fn string_field(value: &Value, key: &str) -> Result<String, BillingError> {
     value
         .get(key)
@@ -629,5 +680,59 @@ mod tests {
             guard[0].1, guard[1].1,
             "the signature changes with the timestamp"
         );
+    }
+
+    #[test]
+    fn username_ignores_a_blank_name_and_the_account_id() {
+        let ids = ["AGNT-abc123", "acct_test"];
+        assert_eq!(choose_username(Some("Ada"), None, &ids, "Local"), "Ada");
+        assert_eq!(choose_username(Some("  AGNT-abc123  "), None, &ids, ""), "");
+        assert_eq!(
+            choose_username(Some("agnt-abc123"), None, &ids, "Ada"),
+            "Ada"
+        );
+        assert_eq!(choose_username(Some(""), Some("  "), &ids, "   "), "");
+        assert_eq!(
+            choose_username(None, Some("From account"), &ids, "Local"),
+            "From account"
+        );
+        assert_eq!(choose_username(None, None, &ids, "  Local  "), "Local");
+    }
+
+    #[tokio::test]
+    async fn agent_profile_uses_the_same_bearer_key_as_account() {
+        let seen = Seen::default();
+        let app = Router::new()
+            .route(
+                "/agents/me",
+                get({
+                    let seen = seen.clone();
+                    move |headers: axum::http::HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            *seen.auth.lock().unwrap() = auth;
+                            Json(json!({
+                                "billing_id": "AGNT-abc123",
+                                "display_name": "Ada"
+                            }))
+                        }
+                    }
+                }),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut client = BillingClient::new(format!("http://127.0.0.1:{port}"));
+        client.set_agent_key("tsk_test");
+        let profile = client.agent_profile().await.unwrap();
+        assert_eq!(profile["display_name"], "Ada");
+        assert_eq!(seen.auth.lock().unwrap().as_str(), "Bearer tsk_test");
     }
 }

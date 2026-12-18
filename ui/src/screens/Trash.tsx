@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { invoke, listenBulk } from "../api";
+import { libraryChanged } from "../library";
 import { Overlay } from "../components/Overlay";
 import { holdWindowFullscreen } from "../fullscreen";
 import { emptyTrashConfirm, emptyTrashResult, emptyingTrash, withoutIds, type BulkReport } from "../bulk";
@@ -53,6 +54,7 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
       const report = await invoke<BulkReport>("trash_empty");
       const failed = report?.failed ?? [];
       await reload();
+      libraryChanged();
       onNotice(emptyTrashResult(failed.length, report?.total ?? count));
     } catch {
       await reload();
@@ -69,6 +71,7 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
     onNotice("Restoring…");
     try {
       await invoke("trash_restore", { objectId: entry.object_id });
+      libraryChanged();
       onNotice("Restored.");
     } catch {
       onNotice("Couldn't restore that file. It is still in Trash.");
@@ -85,6 +88,7 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
     setRestoring(entry.object_id);
     try {
       await invoke("trash_delete", { objectId: entry.object_id });
+      libraryChanged();
       onNotice("Deleted.");
     } catch {
       onNotice("Couldn't delete that file. It is still in Trash.");

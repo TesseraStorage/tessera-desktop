@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Folder, LogOut, Settings as SettingsIcon, Trash2, UserRound, X } from "lucide-react";
+import { LogOut, Settings as SettingsIcon, Trash2, UserRound, X } from "lucide-react";
 import { account, invoke, loadSettings, sessionState } from "./api";
+import { FolderTree } from "./components/FolderTree";
 import { Lockup } from "./components/Lockup";
 import { Overlay } from "./components/Overlay";
 import { AccountScreen } from "./screens/Account";
@@ -182,12 +183,15 @@ export function App() {
     <div className="shell">
       <nav className="nav">
         <Lockup />
-        <button className="nav-item" aria-current={view === "files" ? "page" : undefined} onClick={() => setView("files")}><Folder size={16} /> Files</button>
-        <button className="nav-item" aria-current={view === "trash" ? "page" : undefined} onClick={() => setView("trash")}><Trash2 size={16} /> Trash</button>
-        <button className="nav-item" aria-current={view === "account" ? "page" : undefined} onClick={() => setView("account")}><UserRound size={16} /> Account</button>
-        <div className="spacer" />
-        <button className="nav-item" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><SettingsIcon size={16} /> Settings</button>
-        <button className="nav-item" onClick={() => invoke<Phase>("logout").then(setPhase)}><LogOut size={16} /> Log out</button>
+        <FolderTree view={view} onView={setView} />
+        <div className="nav-rest">
+          <button className="nav-item" aria-current={view === "trash" ? "page" : undefined} onClick={() => setView("trash")}><Trash2 size={16} /> Trash</button>
+          <button className="nav-item" aria-current={view === "account" ? "page" : undefined} onClick={() => setView("account")}><UserRound size={16} /> Account</button>
+        </div>
+        <div className="nav-foot">
+          <button className="nav-item" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><SettingsIcon size={16} /> Settings</button>
+          <button className="nav-item" onClick={() => invoke<Phase>("logout").then(setPhase)}><LogOut size={16} /> Log out</button>
+        </div>
       </nav>
       <main className="main">
         {view === "files" && (
