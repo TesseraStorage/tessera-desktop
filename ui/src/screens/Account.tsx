@@ -26,6 +26,15 @@ export function showGoodStandingNote(account: Account): boolean {
   );
 }
 
+/** A later account read with no name keeps the name already on screen. */
+export function mergeAccount(previous: Account | null, next: Account): Account {
+  const known = previous?.username?.trim() ?? "";
+  const incoming = next.username?.trim() ?? "";
+  if (incoming || !known) return next;
+  if (previous?.billing_id && next.billing_id && previous.billing_id !== next.billing_id) return next;
+  return { ...next, username: known };
+}
+
 export function uploadStatus(canUpload: boolean): string {
   return canUpload ? "Allowed" : "Paused, top up to continue";
 }

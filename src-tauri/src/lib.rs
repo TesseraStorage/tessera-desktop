@@ -538,17 +538,12 @@ fn json_text(value: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// Profile `display_name` wins. The account id stored when no name was set is ignored.
+/// A real profile name replaces the saved one. A failed profile read keeps it.
 fn username_for(
     account: &serde_json::Value,
     profile: Option<&serde_json::Value>,
     state: &Desktop,
 ) -> String {
-    let local = state
-        .display_name
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone();
     let signed_in = match state
         .session
         .lock()
@@ -571,14 +566,60 @@ fn username_for(
         profile_account.as_str(),
         signed_in.as_str(),
     ];
-    choose_username(
-        profile
-            .and_then(|value| value.get("display_name"))
-            .and_then(|item| item.as_str()),
+    let profile_name = profile
+        .and_then(|value| value.get("display_name"))
+        .and_then(|item| item.as_str());
+    let remembered = state
+        .display_name
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let resolved = choose_username(
+        profile_name,
         account.get("name").and_then(|item| item.as_str()),
         &ids,
-        &local,
-    )
+        &remembered,
+    );
+    if profile_name
+        .is_some_and(|name| choose_username(Some(name), None, &ids, "").as_str() == resolved)
+        && resolved != remembered
+    {
+        remember_display_name(state, &signed_in, &resolved);
+    }
+    if resolved.is_empty() {
+        let again = state
+            .display_name
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        return choose_username(None, None, &ids, &again);
+    }
+    resolved
+}
+
+fn remember_display_name(state: &Desktop, account_id: &str, name: &str) {
+    {
+        let mut slot = state
+            .display_name
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *slot == name {
+            return;
+        }
+        *slot = name.to_string();
+    }
+    let name = name.to_string();
+    let account_id = account_id.to_string();
+    tokio::spawn(async move {
+        let Ok(Some(mut saved)) = load_keychain_within(KEYCHAIN_LOAD_TIMEOUT).await else {
+            return;
+        };
+        if saved.account_id != account_id || saved.display_name == name {
+            return;
+        }
+        saved.display_name = name;
+        let _ = save_keychain_within(KEYCHAIN_LOAD_TIMEOUT, &saved).await;
+    });
 }
 
 #[tauri::command]

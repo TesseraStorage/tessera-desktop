@@ -451,15 +451,15 @@ pub fn choose_username(
     account_ids: &[&str],
     local_name: &str,
 ) -> String {
-    for candidate in [profile_display_name, account_name, Some(local_name)]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(name) = real_display_name(candidate, account_ids) {
-            return name;
-        }
+    if let Some(name) = profile_display_name.and_then(|name| real_display_name(name, account_ids)) {
+        return name;
     }
-    String::new()
+    if let Some(name) = real_display_name(local_name, account_ids) {
+        return name;
+    }
+    account_name
+        .and_then(|name| real_display_name(name, account_ids))
+        .unwrap_or_default()
 }
 
 fn real_display_name(candidate: &str, account_ids: &[&str]) -> Option<String> {
@@ -694,9 +694,34 @@ mod tests {
         assert_eq!(choose_username(Some(""), Some("  "), &ids, "   "), "");
         assert_eq!(
             choose_username(None, Some("From account"), &ids, "Local"),
+            "Local"
+        );
+        assert_eq!(
+            choose_username(None, Some("From account"), &ids, ""),
             "From account"
         );
         assert_eq!(choose_username(None, None, &ids, "  Local  "), "Local");
+    }
+
+    #[test]
+    fn a_failed_profile_read_keeps_the_known_username() {
+        let ids = ["AGNT-abc123"];
+        assert_eq!(
+            choose_username(None, None, &ids, "Tessera Corp"),
+            "Tessera Corp"
+        );
+        assert_eq!(
+            choose_username(Some("AGNT-abc123"), None, &ids, "Tessera Corp"),
+            "Tessera Corp"
+        );
+        assert_eq!(
+            choose_username(Some("agnt-abc123"), Some(""), &ids, "Tessera Corp"),
+            "Tessera Corp"
+        );
+        assert_eq!(
+            choose_username(Some("Newer Name"), None, &ids, "Tessera Corp"),
+            "Newer Name"
+        );
     }
 
     #[tokio::test]

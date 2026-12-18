@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { balanceAboveZero, showGoodStandingNote, timeLeftValue, uploadStatus } from "./Account";
+import { balanceAboveZero, mergeAccount, showGoodStandingNote, timeLeftValue, uploadStatus } from "./Account";
 import { plainGateBanner } from "../words";
 import type { Account, Gate } from "../types";
 
@@ -42,5 +42,16 @@ describe("showGoodStandingNote", () => {
     expect(plainGateBanner("Technical validation: upload used; your one download is still available.", false, true)).toBe(
       "Your free upload is used. You can still download once. Top up to upload more.",
     );
+  });
+});
+
+describe("mergeAccount", () => {
+  it("keeps a known username when a later read has none", () => {
+    const previous = account({ username: "Tessera Corp" });
+    const next = account({ username: "" });
+    expect(mergeAccount(previous, next).username).toBe("Tessera Corp");
+    expect(mergeAccount(previous, account({ username: "Newer Name" })).username).toBe("Newer Name");
+    expect(mergeAccount(previous, account({ billing_id: "other", username: "" })).username).toBe("");
+    expect(mergeAccount(null, next).username).toBe("");
   });
 });

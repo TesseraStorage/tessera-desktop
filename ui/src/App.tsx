@@ -4,7 +4,7 @@ import { account, invoke, loadSettings, sessionState } from "./api";
 import { FolderTree } from "./components/FolderTree";
 import { Lockup } from "./components/Lockup";
 import { Overlay } from "./components/Overlay";
-import { AccountScreen } from "./screens/Account";
+import { AccountScreen, mergeAccount } from "./screens/Account";
 import { AuthScreen } from "./screens/Auth";
 import { FilesScreen } from "./screens/Files";
 import { SettingsScreen } from "./screens/Settings";
@@ -70,8 +70,12 @@ export function App() {
   const refreshAccount = useCallback(async () => {
     try {
       const next = await account();
-      setAcct(next);
-      return next;
+      let shown = next;
+      setAcct((current) => {
+        shown = mergeAccount(current, next);
+        return shown;
+      });
+      return shown;
     } catch (err) {
       setNotice(shown(err));
       return null;
@@ -121,6 +125,15 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
   }, [settings.theme]);
+
+  const signedInId = phase?.kind === "signed_in" ? phase.account_id : "";
+  useEffect(() => {
+    setAcct((current) => {
+      if (!signedInId) return null;
+      if (current?.billing_id && current.billing_id !== signedInId) return null;
+      return current;
+    });
+  }, [signedInId]);
 
   useEffect(() => {
     if (phase?.kind === "signed_in") {
