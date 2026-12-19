@@ -90,21 +90,49 @@ test("moving a file onto a folder that already has that name asks first", async 
     sessionStorage.setItem("tessera-e2e-collision", "1");
   });
   await signIn(page);
-  const rootZ = page.locator(".grid button.tile").filter({ has: page.getByText("Z", { exact: true }) });
-  await expect(rootZ).toBeVisible();
-  await rootZ.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
-  const dialog = page.getByRole("dialog", { name: 'A file named "Z" already exists' });
+  const rootMovie = page.locator(".grid button.tile").filter({ has: page.getByText("harbor.mp4", { exact: true }) });
+  await expect(rootMovie).toBeVisible();
+  await rootMovie.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
+  const dialog = page.getByRole("dialog", { name: 'A file named "harbor.mp4" already exists' });
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('"Z" is already in "Movies".');
+  await expect(dialog).toContainText('"harbor.mp4" is already in "Movies".');
   await expect(page.getByText("os error")).toHaveCount(0);
   await expect(page.getByText("Didn't finish")).toHaveCount(0);
+  await expect(page.getByText("Movies/Z")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(rootZ).toBeVisible();
-  await rootZ.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
+  await expect(rootMovie).toBeVisible();
+  await rootMovie.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
   await page.getByRole("dialog").getByRole("button", { name: "Keep both" }).click();
-  await expect(rootZ).toHaveCount(0);
+  await expect(rootMovie).toHaveCount(0);
   await page.getByRole("treeitem", { name: "Movies", exact: true }).click();
-  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("Z", { exact: true }) })).toBeVisible();
-  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("Z (2)", { exact: true }) })).toBeVisible();
+  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("harbor.mp4", { exact: true }) })).toBeVisible();
+  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("harbor (2).mp4", { exact: true }) })).toBeVisible();
+});
+
+test("right-click Details opens the panel in grid and list", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: "harbor.mp4" }).click();
+  await expect(page.locator("#inspector")).toBeVisible();
+  await page.getByRole("button", { name: "Close details" }).click();
+  await expect(page.locator("#inspector")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "harbor.mp4" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Details" }).click();
+  await expect(page.locator("#inspector")).toBeVisible();
+  await expect(page.locator("#inspector h2")).toHaveText("harbor.mp4");
+
+  await page.getByRole("button", { name: "field.jpg" }).click();
+  await expect(page.locator("#inspector h2")).toHaveText("field.jpg");
+  await page.getByRole("button", { name: "harbor.mp4" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Details" }).click();
+  await expect(page.locator("#inspector")).toBeVisible();
+  await expect(page.locator("#inspector h2")).toHaveText("harbor.mp4");
+
+  await page.getByRole("button", { name: "Close details" }).click();
+  await page.getByRole("button", { name: "List", exact: true }).click();
+  await page.locator(".list-row").filter({ has: page.getByText("harbor.mp4", { exact: true }) }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Details" }).click();
+  await expect(page.locator("#inspector")).toBeVisible();
+  await expect(page.locator("#inspector h2")).toHaveText("harbor.mp4");
 });

@@ -138,8 +138,7 @@ function staticCatalog(): Entry[] {
   if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("tessera-e2e-collision") === "1") {
     rows.push(
       { name: "Movies", path: "Movies", entry_kind: "folder", size: 0, updated: "2026-12-11T12:00:00Z", version: 0, media: "other" },
-      { name: "Z", path: "Z", entry_kind: "file", size: 12_000_000, updated: "2026-12-11T12:00:00Z", object_id: "root-z", version: 1, media: "video_native" },
-      { name: "Z", path: "Movies/Z", entry_kind: "file", size: 12_000_000, updated: "2026-12-11T12:00:00Z", object_id: "movies-z", version: 1, media: "video_native" },
+      { name: "harbor.mp4", path: "Movies/harbor.mp4", entry_kind: "file", size: 48_000_000, updated: "2026-12-05T18:12:00Z", object_id: "movies-harbor", version: 1, media: "video_native" },
     );
   }
   let prefix = DEEP[0];

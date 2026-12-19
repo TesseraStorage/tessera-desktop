@@ -854,7 +854,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         <div className="menu" style={{ left: menu.x, top: menu.y }} role="menu">
           {!menu.path && selected.length === 0 && <button role="menuitem" onClick={() => { setMenu(null); setFolderName(""); setNaming(true); }}>New folder</button>}
           {menuEntry?.entry_kind === "file" && (
-            <button role="menuitem" onClick={() => { setSelected([menuEntry.path]); setMenu(null); }}>Details</button>
+            <button role="menuitem" onClick={() => { setSelected([menuEntry.path]); setDetails(true); setMenu(null); }}>Details</button>
           )}
           {menu.path && <button role="menuitem" onClick={() => download(menuPaths)}>Download</button>}
           {menu.path && <button role="menuitem" onClick={() => { setDestPath(""); setMoving(true); setMenu(null); }}>Move</button>}
