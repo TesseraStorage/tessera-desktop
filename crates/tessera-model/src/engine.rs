@@ -22,6 +22,59 @@ use crate::paths::{self, reject_upload_path};
 use crate::pause::PauseGate;
 use crate::store::{ObjectStore, StoreError, SyncBatch};
 
+/// What to do when the destination folder already has that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveChoice {
+    Replace,
+    KeepBoth,
+}
+
+/// A name that is already in the destination folder.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MoveConflict {
+    pub name: String,
+    pub folder: String,
+    pub is_folder: bool,
+}
+
+fn join_dest(dest_dir: &str, name: &str) -> String {
+    if dest_dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dest_dir}/{name}")
+    }
+}
+
+fn path_taken(objects: &[ObjectRecord], path: &str) -> bool {
+    objects.iter().any(|object| {
+        object.logical_path == path || object.logical_path.starts_with(&format!("{path}/"))
+    })
+}
+
+fn source_is_folder(objects: &[ObjectRecord], source: &str) -> bool {
+    objects.iter().any(|object| {
+        object.kind == ObjectKind::Folder && object.logical_path == source
+            || object.logical_path.starts_with(&format!("{source}/"))
+    }) && !objects
+        .iter()
+        .any(|object| object.kind == ObjectKind::File && object.logical_path == source)
+}
+
+/// `movie.mp4` becomes `movie (2).mp4`. A name with no extension becomes `name (2)`.
+fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    for number in 2..10_000 {
+        let candidate = format!("{stem} ({number}){ext}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem} (2){ext}")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("{0}")]
@@ -576,29 +629,78 @@ impl Engine {
         self.rewrite_to(&object, &dest).await
     }
 
+    /// Names that are already in `dest_dir` for these items. Nothing is moved.
+    pub fn move_conflicts(
+        &self,
+        sources: &[String],
+        dest_dir: &str,
+    ) -> Result<Vec<MoveConflict>, EngineError> {
+        let dest_dir = dest_dir.trim_matches('/').to_string();
+        let objects = self.db.objects()?;
+        let mut conflicts = Vec::new();
+        for source in collapse_roots(sources) {
+            let name = paths::base_name(&source);
+            if name.is_empty() {
+                continue;
+            }
+            let target = join_dest(&dest_dir, name);
+            if target == source {
+                continue;
+            }
+            if path_taken(&objects, &target) {
+                conflicts.push(MoveConflict {
+                    name: name.to_string(),
+                    folder: dest_dir.clone(),
+                    is_folder: source_is_folder(&objects, &source),
+                });
+            }
+        }
+        Ok(conflicts)
+    }
+
     /// Move files and folders into `dest_dir`. A folder moves with everything
     /// under it. The storage object is rewritten in place, the same call rename
     /// uses, so the bytes stay where they are. Several rewrites run at once.
+    /// `Replace` moves the item already in that folder to Trash first.
+    /// `KeepBoth` gives the moved item a free name such as `name (2).ext`.
     pub async fn move_into(
         self: &Arc<Self>,
         sources: &[String],
         dest_dir: &str,
+        choice: MoveChoice,
         progress: BulkProgress,
     ) -> Result<BulkReport, EngineError> {
         let dest_dir = dest_dir.trim_matches('/').to_string();
-        let objects = self.db.objects()?;
         let roots = collapse_roots(sources);
+        if choice == MoveChoice::Replace {
+            let objects = self.db.objects()?;
+            for source in &roots {
+                let name = paths::base_name(source);
+                let target = join_dest(&dest_dir, name);
+                if target != *source && path_taken(&objects, &target) {
+                    self.clear_destination(&target).await?;
+                }
+            }
+        }
+        let objects = self.db.objects()?;
+        let mut claimed: HashSet<String> = HashSet::new();
         let mut plan: Vec<(String, ObjectRecord, String)> = Vec::new();
         for source in &roots {
-            let name = paths::base_name(source);
+            let mut name = paths::base_name(source).to_string();
             if name.is_empty() || name == "." || name == ".." {
                 return Err(EngineError::Blocked("That name cannot be moved.".into()));
             }
-            let new_root = if dest_dir.is_empty() {
-                name.to_string()
-            } else {
-                format!("{dest_dir}/{name}")
-            };
+            let mut new_root = join_dest(&dest_dir, &name);
+            if claimed.contains(&new_root)
+                || (choice == MoveChoice::KeepBoth && path_taken(&objects, &new_root))
+            {
+                name = free_name(&name, |candidate| {
+                    let path = join_dest(&dest_dir, candidate);
+                    path_taken(&objects, &path) || claimed.contains(&path)
+                });
+                new_root = join_dest(&dest_dir, &name);
+            }
+            claimed.insert(new_root.clone());
             if new_root == *source || new_root.starts_with(&format!("{source}/")) {
                 return Err(EngineError::Blocked(
                     "A folder cannot be moved into itself.".into(),
@@ -631,14 +733,18 @@ impl Engine {
         let mut dest_index: HashMap<String, usize> = HashMap::new();
         for (report_as, object, new_logical) in plan {
             if let Some(existing) = self.db.object_by_path(&new_logical)? {
-                if existing.object_id != object.object_id && existing.kind != ObjectKind::File {
+                if existing.object_id == object.object_id {
+                    continue;
+                }
+                if choice != MoveChoice::Replace {
                     return Err(EngineError::Blocked(
                         "Something with that name is already in that folder.".into(),
                     ));
                 }
-                if existing.object_id == object.object_id {
-                    continue;
-                }
+            } else if choice != MoveChoice::Replace && path_taken(&objects, &new_logical) {
+                return Err(EngineError::Blocked(
+                    "Something with that name is already in that folder.".into(),
+                ));
             }
             let remote = match object.kind {
                 ObjectKind::Folder => paths::folder_marker_remote(&new_logical),
@@ -833,6 +939,28 @@ impl Engine {
                 other => other,
             },
             StoreOp::Delete(id) => self.delete_permanent(&id).await,
+        }
+    }
+
+    async fn clear_destination(self: &Arc<Self>, path: &str) -> Result<(), EngineError> {
+        let objects = self.db.objects()?;
+        let folder = objects.iter().any(|object| {
+            object.kind == ObjectKind::Folder && object.logical_path == path
+                || object.logical_path.starts_with(&format!("{path}/"))
+        });
+        if folder {
+            return self.remove_folder(path).await;
+        }
+        if objects
+            .iter()
+            .any(|object| object.kind == ObjectKind::File && object.logical_path == path)
+        {
+            match self.trash(path).await {
+                Err(EngineError::NotFound(_)) => Ok(()),
+                other => other,
+            }
+        } else {
+            Ok(())
         }
     }
 
@@ -1565,7 +1693,12 @@ mod tests {
         let folder = engine.create_folder("archive").unwrap();
         wait_status(&engine, &folder, JobStatus::Done).await;
         engine
-            .move_into(&["notes/hello.txt".into()], "archive", BulkProgress::none())
+            .move_into(
+                &["notes/hello.txt".into()],
+                "archive",
+                MoveChoice::Replace,
+                BulkProgress::none(),
+            )
             .await
             .unwrap();
         assert!(engine
@@ -1984,7 +2117,7 @@ mod tests {
         let paths: Vec<String> = names.into_iter().map(str::to_string).collect();
         let started = std::time::Instant::now();
         let report = engine
-            .move_into(&paths, "box", BulkProgress::none())
+            .move_into(&paths, "box", MoveChoice::Replace, BulkProgress::none())
             .await
             .unwrap();
         assert!(store.max_inflight.load(Ordering::SeqCst) > 1);
@@ -1994,6 +2127,91 @@ mod tests {
         assert!(engine.db.object_by_path("c.txt").unwrap().is_some());
         assert!(engine.db.object_by_path("box/a.txt").unwrap().is_some());
         assert!(engine.db.object_by_path("a.txt").unwrap().is_none());
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn a_same_name_move_can_replace_or_keep_both_without_an_upload() {
+        let (engine, store, _dir) = setup();
+        seed_object(&engine, &store, "root-z", "Z", "Z", ObjectKind::File);
+        seed_object(
+            &engine,
+            &store,
+            "movies-z",
+            "Movies/Z",
+            "Movies/Z",
+            ObjectKind::File,
+        );
+        let conflicts = engine.move_conflicts(&["Z".into()], "Movies").unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].name, "Z");
+        assert_eq!(conflicts[0].folder, "Movies");
+
+        let kept = engine
+            .move_into(
+                &["Z".into()],
+                "Movies",
+                MoveChoice::KeepBoth,
+                BulkProgress::none(),
+            )
+            .await
+            .unwrap();
+        assert!(kept.failed.is_empty());
+        assert!(engine.db.object_by_path("Z").unwrap().is_none());
+        assert!(engine.db.object_by_path("Movies/Z").unwrap().is_some());
+        assert_eq!(
+            engine
+                .db
+                .object_by_path("Movies/Z (2)")
+                .unwrap()
+                .unwrap()
+                .object_id,
+            "root-z"
+        );
+        assert!(engine
+            .db
+            .jobs()
+            .unwrap()
+            .iter()
+            .all(|job| job.direction != crate::db::Direction::Upload));
+
+        seed_object(&engine, &store, "root-z2", "Z", "Z", ObjectKind::File);
+        let replaced = engine
+            .move_into(
+                &["Z".into()],
+                "Movies",
+                MoveChoice::Replace,
+                BulkProgress::none(),
+            )
+            .await
+            .unwrap();
+        assert!(replaced.failed.is_empty());
+        assert!(engine.db.object_by_path("Z").unwrap().is_none());
+        assert_eq!(
+            engine
+                .db
+                .object_by_path("Movies/Z")
+                .unwrap()
+                .unwrap()
+                .object_id,
+            "root-z2"
+        );
+        let trashed = catalog::trash_entries(&engine.db.objects().unwrap());
+        assert!(trashed.iter().any(|entry| entry.object_id == "movies-z"));
+        assert!(engine
+            .move_conflicts(&["Movies/Z (2)".into()], "Movies")
+            .unwrap()
+            .is_empty());
+        engine
+            .move_into(
+                &["Movies/Z (2)".into()],
+                "",
+                MoveChoice::Replace,
+                BulkProgress::none(),
+            )
+            .await
+            .unwrap();
+        assert!(engine.db.object_by_path("Z (2)").unwrap().is_some());
         engine.stop();
     }
 

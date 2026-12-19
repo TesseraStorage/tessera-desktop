@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
 import { ChevronDown, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
 import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
-import { beginInternalDrag, endInternalDrag, INTERNAL_DRAG, MOVE_EVENT, readDragPaths } from "../drag";
+import { beginInternalDrag, endInternalDrag, internalDragBlocksUpload, INTERNAL_DRAG, MOVE_EVENT, pathsToMove, readDragPaths } from "../drag";
+import { collisionBody, collisionTitle, type MoveConflict } from "../moveCopy";
 import { FolderGlyph } from "../components/FolderGlyph";
 import { currentFolder, libraryChanged, openFolder, watchFolder } from "../library";
 import { Overlay } from "../components/Overlay";
@@ -16,7 +17,7 @@ import { Crumbs } from "../components/Crumbs";
 import { Lockup } from "../components/Lockup";
 import { Queue } from "../components/Queue";
 import { Viewer } from "../components/Viewer";
-import { acceptFileDrop, dropClientPoint, dropPlatform, readDropFolder, uploadFolderForDrop, type RecentDrop } from "../drop";
+import { acceptFileDrop, dropClientPoint, dropPlatform, externalDropAllowed, readDropFolder, uploadFolderForDrop, type RecentDrop } from "../drop";
 import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
 import { shown } from "../plain";
@@ -46,6 +47,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [dropping, setDropping] = useState(false);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
+  const [collision, setCollision] = useState<{ paths: string[]; dest: string; conflicts: MoveConflict[] } | null>(null);
   const [destPath, setDestPath] = useState("");
   const [moveFolders, setMoveFolders] = useState<string[]>([]);
   const anchor = useRef<string | null>(null);
@@ -224,6 +226,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         setMenu(null);
         setNaming(false);
         setMoving(false);
+        setCollision(null);
         setUploadOpen(false);
         if (closeDetails) setDetails(false);
         return;
@@ -295,6 +298,11 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     void import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => {
         const payload = event.payload;
+        if (!externalDropAllowed(internalDragBlocksUpload())) {
+          setDropping(false);
+          setDropTarget(null);
+          return;
+        }
         if (payload.type === "leave") {
           setDropping(false);
           setDropTarget(null);
@@ -305,6 +313,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         if (payload.type === "drop") {
           setDropping(false);
           setDropTarget(null);
+          if (!externalDropAllowed(internalDragBlocksUpload())) return;
           const decision = acceptFileDrop(payload.paths, Date.now(), recentDrop.current);
           recentDrop.current = decision.recent;
           if (decision.accept) uploadRef.current(payload.paths, uploadFolderForDrop(hovered, prefixRef.current));
@@ -465,7 +474,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }
 
   function isInternalDrag(event: DragEvent) {
-    return internalDrag.current || Array.from(event.dataTransfer.types).includes(INTERNAL_DRAG);
+    return internalDrag.current || internalDragBlocksUpload() || Array.from(event.dataTransfer.types).includes(INTERNAL_DRAG);
   }
 
   function isOsFileDrag(event: DragEvent) {
@@ -505,12 +514,30 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }
 
   async function moveTo(paths: string[], dest: string) {
-    const movingPaths = paths.filter((path) => path !== dest && !dest.startsWith(`${path}/`));
+    const movingPaths = pathsToMove(paths, dest);
+    if (movingPaths.length === 0) return;
+    try {
+      const conflicts = await invoke<MoveConflict[]>("move_conflicts", { paths: movingPaths, dest });
+      if (conflicts.length > 0) {
+        setMoving(false);
+        setCollision({ paths: movingPaths, dest, conflicts });
+        return;
+      }
+    } catch (err) {
+      onNotice(shown(err));
+      return;
+    }
+    await finishMove(movingPaths, dest, "replace");
+  }
+
+  async function finishMove(paths: string[], dest: string, mode: "replace" | "keep_both") {
+    const movingPaths = paths;
+    setCollision(null);
     const failed = await runBulk(
       movingPaths,
       "Moving",
       "move-progress",
-      () => invoke<BulkReport>("move_into", { paths: movingPaths, dest }),
+      () => invoke<BulkReport>("move_into", { paths: movingPaths, dest, mode }),
       moveResult,
       "Couldn't move those items. Try again.",
     );
@@ -834,6 +861,19 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           {menu.path && <button role="menuitem" onClick={() => trash(menuPaths)}>Move to trash</button>}
         </div>
         </>
+      )}
+      {collision && (
+        <Overlay labelledBy="move-collision-title">
+          <div className="prompt">
+            <h2 id="move-collision-title">{collisionTitle(collision.conflicts)}</h2>
+            <p className="lede">{collisionBody(collision.conflicts, collision.dest)}</p>
+            <div className="actions">
+              <button className="btn primary" onClick={() => void finishMove(collision.paths, collision.dest, "replace")}>Replace</button>
+              <button className="btn" onClick={() => void finishMove(collision.paths, collision.dest, "keep_both")}>Keep both</button>
+              <button className="btn" autoFocus onClick={() => setCollision(null)}>Cancel</button>
+            </div>
+          </div>
+        </Overlay>
       )}
       {moving && (
         <Overlay label="Move">

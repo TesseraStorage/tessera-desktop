@@ -135,6 +135,13 @@ function baseOf(path: string): string {
 
 function staticCatalog(): Entry[] {
   const rows: Entry[] = sample.map((entry) => ({ ...entry }));
+  if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("tessera-e2e-collision") === "1") {
+    rows.push(
+      { name: "Movies", path: "Movies", entry_kind: "folder", size: 0, updated: "2026-12-11T12:00:00Z", version: 0, media: "other" },
+      { name: "Z", path: "Z", entry_kind: "file", size: 12_000_000, updated: "2026-12-11T12:00:00Z", object_id: "root-z", version: 1, media: "video_native" },
+      { name: "Z", path: "Movies/Z", entry_kind: "file", size: 12_000_000, updated: "2026-12-11T12:00:00Z", object_id: "movies-z", version: 1, media: "video_native" },
+    );
+  }
   let prefix = DEEP[0];
   for (let index = 1; index < DEEP.length; index += 1) {
     const name = DEEP[index];
@@ -288,12 +295,47 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       }
       return undefined as T;
     }
-    case "move_into": {
+    case "move_conflicts": {
       const paths = (args?.paths as string[] | undefined) ?? [];
       const dest = String(args?.dest ?? "").replace(/\/+$/, "");
       const all = library();
+      const conflicts = paths.flatMap((from) => {
+        const name = baseOf(from);
+        const target = dest ? `${dest}/${name}` : name;
+        if (target === from) return [];
+        const hit = all.find((entry) => entry.path === target || entry.path.startsWith(`${target}/`));
+        if (!hit) return [];
+        const source = all.find((entry) => entry.path === from);
+        return [{ name, folder: dest, is_folder: source?.entry_kind === "folder" }];
+      });
+      return conflicts as T;
+    }
+    case "move_into": {
+      const paths = (args?.paths as string[] | undefined) ?? [];
+      const dest = String(args?.dest ?? "").replace(/\/+$/, "");
+      const mode = String(args?.mode ?? "replace");
+      const all = library();
       for (const from of paths) {
-        const target = dest ? `${dest}/${baseOf(from)}` : baseOf(from);
+        let name = baseOf(from);
+        let target = dest ? `${dest}/${name}` : name;
+        const taken = (path: string) => all.some((entry) => entry.path === path || entry.path.startsWith(`${path}/`));
+        if (mode === "keep_both" && taken(target) && target !== from) {
+          const dot = name.lastIndexOf(".");
+          const stem = dot > 0 ? name.slice(0, dot) : name;
+          const ext = dot > 0 ? name.slice(dot) : "";
+          let n = 2;
+          while (taken(dest ? `${dest}/${stem} (${n})${ext}` : `${stem} (${n})${ext}`)) n += 1;
+          name = `${stem} (${n})${ext}`;
+          target = dest ? `${dest}/${name}` : name;
+        } else if (mode === "replace" && taken(target) && target !== from) {
+          for (let index = all.length - 1; index >= 0; index -= 1) {
+            const entry = all[index];
+            if (entry.path === target || entry.path.startsWith(`${target}/`)) {
+              removed.push(entry);
+              all.splice(index, 1);
+            }
+          }
+        }
         for (const entry of all) {
           if (entry.path === from || entry.path.startsWith(`${from}/`)) {
             entry.path = `${target}${entry.path.slice(from.length)}`;
@@ -465,14 +507,14 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
     case "open_release":
       return undefined as T;
     case "app_info":
-      return { version: "1.0.2", updates: !appStore } as T;
+      return { version: "1.0.3", updates: !appStore } as T;
     case "check_update":
       if (updateFailed) throw new Error("Couldn't check for updates right now. Try again later.");
-      if (appStore) return { enabled: false, current: "1.0.2", latest: "", available: false } as T;
+      if (appStore) return { enabled: false, current: "1.0.3", latest: "", available: false } as T;
       if (fakeLatest) {
-        return { enabled: true, current: "1.0.2", latest: fakeLatest, available: fakeLatest !== "1.0.2" } as T;
+        return { enabled: true, current: "1.0.3", latest: fakeLatest, available: fakeLatest !== "1.0.3" } as T;
       }
-      return { enabled: true, current: "1.0.2", latest: "1.0.2", available: false } as T;
+      return { enabled: true, current: "1.0.3", latest: "1.0.3", available: false } as T;
     default:
       return undefined as T;
   }

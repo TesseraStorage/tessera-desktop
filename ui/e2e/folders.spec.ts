@@ -84,3 +84,27 @@ test("the sidebar folder tree opens, nests, and stays in step with moves", async
   await expect(page.getByRole("treeitem", { name: "2024", exact: true })).not.toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("navigation").getByRole("button", { name: "Account" })).toHaveAttribute("aria-current", "page");
 });
+
+test("moving a file onto a folder that already has that name asks first", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("tessera-e2e-collision", "1");
+  });
+  await signIn(page);
+  const rootZ = page.locator(".grid button.tile").filter({ has: page.getByText("Z", { exact: true }) });
+  await expect(rootZ).toBeVisible();
+  await rootZ.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
+  const dialog = page.getByRole("dialog", { name: 'A file named "Z" already exists' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('"Z" is already in "Movies".');
+  await expect(page.getByText("os error")).toHaveCount(0);
+  await expect(page.getByText("Didn't finish")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(rootZ).toBeVisible();
+  await rootZ.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));
+  await page.getByRole("dialog").getByRole("button", { name: "Keep both" }).click();
+  await expect(rootZ).toHaveCount(0);
+  await page.getByRole("treeitem", { name: "Movies", exact: true }).click();
+  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("Z", { exact: true }) })).toBeVisible();
+  await expect(page.locator(".grid button.tile").filter({ has: page.getByText("Z (2)", { exact: true }) })).toBeVisible();
+});

@@ -3,9 +3,11 @@ import {
   acceptFileDrop,
   dropClientPoint,
   dropPlatform,
+  externalDropAllowed,
   readDropFolder,
   uploadFolderForDrop,
 } from "./drop";
+import { beginInternalDrag, endInternalDrag, internalDragBlocksUpload } from "./drag";
 
 function tagged(folder: string) {
   return {
@@ -52,5 +54,15 @@ describe("file drops", () => {
     const later = acceptFileDrop(["/tmp/a.mp4"], 2_000, again.recent);
     expect(later.accept).toBe(true);
     expect(acceptFileDrop([], 2_100, later.recent).accept).toBe(false);
+  });
+
+  it("does not upload when the drag started inside the app", () => {
+    beginInternalDrag(["Z"]);
+    expect(internalDragBlocksUpload()).toBe(true);
+    expect(externalDropAllowed(internalDragBlocksUpload())).toBe(false);
+    endInternalDrag();
+    expect(internalDragBlocksUpload()).toBe(true);
+    expect(internalDragBlocksUpload(Date.now() + 1500)).toBe(false);
+    expect(externalDropAllowed(false)).toBe(true);
   });
 });

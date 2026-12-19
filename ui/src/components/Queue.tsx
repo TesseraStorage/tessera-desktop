@@ -6,6 +6,7 @@ import { Overlay } from "./Overlay";
 import { Tip } from "./Tip";
 import { formatBytes } from "../format";
 import { homePoint, type HomePoint } from "../here";
+import { plainTransferError } from "../moveCopy";
 import { transferStatus } from "../transferStatus";
 import { visibleTransfers } from "../transfers";
 import { WorldMap, type MapPlace } from "./WorldMap";
@@ -20,7 +21,7 @@ function finishing(job: Job): boolean {
 }
 
 function extraError(job: Job): string {
-  const error = job.error?.trim();
+  const error = plainTransferError(job.error?.trim() ?? "");
   if (!error) return "";
   const status = transferStatus(job).toLowerCase();
   if (status.includes(error.toLowerCase())) return "";
