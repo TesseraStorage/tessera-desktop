@@ -927,6 +927,9 @@ async fn upload_paths(
     let settings = state.read_settings();
     for path in paths {
         let path = PathBuf::from(&path);
+        if !path.is_absolute() || !path.exists() {
+            return Err("That file isn't on this computer anymore.".into());
+        }
         if path.is_dir() {
             let folder = path
                 .file_name()
@@ -1107,18 +1110,39 @@ async fn restore_version(state: State<'_, Desktop>, object_id: String) -> Result
 }
 
 #[tauri::command]
+fn move_conflicts(
+    state: State<'_, Desktop>,
+    paths: Vec<String>,
+    dest: String,
+) -> Result<Vec<tessera_model::engine::MoveConflict>, String> {
+    state
+        .engine()?
+        .move_conflicts(&paths, &dest)
+        .map_err(|err| plain_failure(err, "Couldn't move those items. Try again."))
+}
+
+#[tauri::command]
 async fn move_into(
     app: AppHandle,
     state: State<'_, Desktop>,
     paths: Vec<String>,
     dest: String,
+    mode: String,
 ) -> Result<BulkReportDto, String> {
+    let choice = match mode.as_str() {
+        "keep_both" => tessera_model::engine::MoveChoice::KeepBoth,
+        "replace" => tessera_model::engine::MoveChoice::Replace,
+        _ => {
+            return Err("Choose whether to replace the existing item or keep both.".into());
+        }
+    };
     let engine = state.engine()?;
     let app_emit = app.clone();
     let report = engine
         .move_into(
             &paths,
             &dest,
+            choice,
             BulkProgress::on(move |tick| emit_tick(&app_emit, "move-progress", tick)),
         )
         .await
@@ -1780,6 +1804,7 @@ pub fn run() {
             versions,
             restore_version,
             rename_path,
+            move_conflicts,
             move_into,
             play,
             ensure_thumbs,

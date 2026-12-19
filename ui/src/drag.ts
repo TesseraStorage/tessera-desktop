@@ -3,15 +3,23 @@ export const MOVE_EVENT = "tessera-move";
 
 let dragging = false;
 let current: string[] = [];
+let endedAt = 0;
 
 export function beginInternalDrag(paths: string[]) {
   dragging = true;
+  endedAt = 0;
   current = paths.filter(Boolean);
 }
 
 export function endInternalDrag() {
   dragging = false;
   current = [];
+  endedAt = Date.now();
+}
+
+/** An in-app drag must not be treated as a file dropped from this computer. */
+export function internalDragBlocksUpload(now = Date.now(), windowMs = 1000): boolean {
+  return dragging || (endedAt > 0 && now - endedAt < windowMs);
 }
 
 export function internalDragActive(): boolean {

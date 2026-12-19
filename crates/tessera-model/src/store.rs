@@ -27,6 +27,16 @@ pub enum StoreError {
 /// and, for a refused pin, a JSON body. Those stay out of the window.
 pub fn plain_upload_error(text: &str) -> String {
     let lower = text.to_lowercase();
+    if lower.contains("os error 2")
+        || lower.contains("no such file")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+    {
+        return "That file isn't on this computer anymore.".into();
+    }
+    if lower.contains("os error") || lower.contains("permission denied") {
+        return "That file couldn't be read. Try again.".into();
+    }
     if lower.contains("not enough funds") || lower.contains("insufficient funds") {
         return "not enough funds".into();
     }
@@ -454,6 +464,14 @@ mod tests {
         assert!(download.to_lowercase().contains("top up"));
         assert!(!download.contains("http"));
         assert!(!download.to_lowercase().contains("internet"));
+    }
+
+    #[test]
+    fn a_missing_local_file_does_not_show_the_system_error() {
+        let plain = plain_upload_error("No such file or directory (os error 2)");
+        assert_eq!(plain, "That file isn't on this computer anymore.");
+        assert!(!plain.contains("os error"));
+        assert!(!plain.contains("No such file"));
     }
 
     #[test]

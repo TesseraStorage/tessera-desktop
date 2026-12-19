@@ -48,6 +48,11 @@ export interface RecentDrop {
   at: number;
 }
 
+/** A drop from this computer is ignored while an in-app drag is underway or just ended. */
+export function externalDropAllowed(internalBlocked: boolean): boolean {
+  return !internalBlocked;
+}
+
 /** Ignore the same paths if the page drop and the window drop both arrive. */
 export function acceptFileDrop(
   paths: string[],
