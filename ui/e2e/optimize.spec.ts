@@ -27,7 +27,9 @@ test("account shows Optimize storage beside Your files and Stored", async ({ pag
   await signIn(page);
   await openAccount(page, "ready");
   await expect(page.getByText("Your files")).toBeVisible();
+  await expect(page.getByText("24 MB")).toBeVisible();
   await expect(page.getByText("Stored", { exact: true })).toBeVisible();
+  await expect(page.getByText("200 MB")).toBeVisible();
   await expect(page.getByRole("button", { name: "Optimize storage" })).toBeVisible();
   await expect(page.getByText("Demo")).toBeVisible();
   await page.screenshot({ path: `${shots}/account_optimize_storage.png` });
@@ -71,5 +73,19 @@ test("already optimized and completed states stay in plain language", async ({ p
   await page.getByRole("button", { name: "Optimize storage" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Optimize storage" }).click();
   await expect(page.getByText("Storage is optimized. Your files now use less space.")).toBeVisible();
+  await expect(page.getByText("24 MB")).toBeVisible();
+  await expect(page.getByText("40 MB")).toBeVisible();
   await page.screenshot({ path: `${shots}/optimize_storage_done.png` });
+});
+
+test("optimize storage can be stopped and keeps progress across screens", async ({ page }) => {
+  await signIn(page);
+  await openAccount(page, "ready");
+  await page.getByRole("button", { name: "Optimize storage" }).click();
+  const dialog = page.getByRole("dialog", { name: "Optimize storage" });
+  await dialog.getByRole("button", { name: "Optimize storage" }).click();
+  await expect(dialog.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await page.getByRole("navigation").getByRole("button", { name: "Drive" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "Account" }).click();
+  await expect(page.getByText("Storage is optimized. Your files now use less space.")).toBeVisible();
 });

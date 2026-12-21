@@ -296,6 +296,6 @@ test("account shows storage, daily cost, and time left", async ({ page }) => {
   await expect(page.getByText("None", { exact: true })).toBeVisible();
   await expect(page.getByText("Top up to keep your files")).toBeVisible();
   await expect(page.getByText("Stored", { exact: true })).toBeVisible();
-  await expect(page.getByText("80 MB").first()).toBeVisible();
+  await expect(page.getByText("24 MB").first()).toBeVisible();
   await page.screenshot({ path: `${shots}/account.png` });
 });

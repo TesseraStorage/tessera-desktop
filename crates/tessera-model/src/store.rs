@@ -435,6 +435,8 @@ pub struct ObjectLayout {
     pub path: String,
     pub size: i64,
     pub sha256: String,
+    pub machine: String,
+    pub root: String,
     pub slabs: Vec<SlabSlice>,
 }
 
@@ -540,6 +542,8 @@ pub trait ObjectStore: Send + Sync {
                     path: object.remote_path.clone(),
                     size: object.size,
                     sha256: object.sha256,
+                    machine: String::new(),
+                    root: String::new(),
                     slabs: vec![SlabSlice {
                         id: object.object_id,
                         length,

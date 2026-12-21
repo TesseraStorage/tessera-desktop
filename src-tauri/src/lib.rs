@@ -4,7 +4,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,7 @@ struct Desktop {
     drive: Arc<DriveSupervisor>,
     optimize_running: Mutex<bool>,
     optimize_cancel: Mutex<Option<CancellationToken>>,
+    session_epoch: AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -227,7 +230,33 @@ impl Desktop {
             drive,
             optimize_running: Mutex::new(false),
             optimize_cancel: Mutex::new(None),
+            session_epoch: AtomicU64::new(0),
         })
+    }
+
+    fn stop_optimize(&self) {
+        if let Some(cancel) = self
+            .optimize_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            cancel.cancel();
+        }
+        for _ in 0..200 {
+            if !*self
+                .optimize_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Ok(engine) = self.engine() {
+            engine.set_hold_uploads(false);
+        }
+        self.sync.set_hold(false);
     }
 
     async fn ensure_stream(&self) -> Result<(), String> {
@@ -391,6 +420,8 @@ impl Desktop {
     }
 
     fn logout_local(&self) {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.stop_optimize();
         let _ = self.drive.disable();
         self.drive.wipe_local_dirs();
         self.drive.clear_store();
@@ -424,6 +455,7 @@ impl Desktop {
     }
 
     fn shutdown_background(&self) {
+        self.stop_optimize();
         let _ = self.drive.disable();
         self.sync.stop();
     }
@@ -634,7 +666,9 @@ async fn optimize_preview(state: State<'_, Desktop>) -> Result<OptimizePreviewDt
             _ => None,
         })
         .unwrap_or(0.0);
-    let funded = plan.nothing_to_do || tessera_model::balance_covers(balance, plan.cost_one_off_usd);
+    let gate = gate_from_account(&account);
+    let funded = plan.nothing_to_do
+        || tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload);
     Ok(OptimizePreviewDto {
         nothing_to_do: plan.nothing_to_do,
         message: if plan.nothing_to_do {
@@ -674,7 +708,15 @@ async fn optimize_run(state: State<'_, Desktop>) -> Result<OptimizePreviewDto, S
         .optimize_cancel
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    if let Ok(engine) = state.engine() {
+        engine.set_hold_uploads(true);
+    }
+    state.sync.set_hold(true);
     let result = optimize_run_inner(&state, &cancel).await;
+    if let Ok(engine) = state.engine() {
+        engine.set_hold_uploads(false);
+    }
+    state.sync.set_hold(false);
     *state
         .optimize_running
         .lock()
@@ -709,59 +751,91 @@ async fn optimize_run_inner(
             funds_message: None,
         });
     }
+    let billing = state
+        .billing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let account = billing.account().await.map_err(ui_err)?;
+    let balance = account
+        .get("balance_usd")
+        .and_then(|item| match item {
+            serde_json::Value::String(text) => text.parse::<f64>().ok(),
+            serde_json::Value::Number(number) => number.as_f64(),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let gate = gate_from_account(&account);
+    if !tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload) {
+        return Err("Add funds before optimizing storage.".into());
+    }
+    let epoch = state.session_epoch.load(Ordering::SeqCst);
+    let account_id = signed_in_account(state);
     let catalog = state.db.objects().map_err(ui_err)?;
-    let replaced = tessera_model::apply_optimize_plan(
+    let outcome = tessera_model::apply_optimize_plan(
         store.as_ref(),
         &catalog,
         &plan,
         Arc::new(|_, _| {}),
         cancel,
     )
-    .await
-    .map_err(|err| {
-        if cancel.is_cancelled() {
-            "Optimize storage was cancelled. Your files were left as they are.".to_string()
-        } else {
-            let _ = err;
-            "Couldn't optimize storage. Your files were left as they are.".to_string()
-        }
-    })?;
-    for (old, mut new) in replaced {
-        new.local_path = old.local_path.clone();
-        new.local_sha256 = old.local_sha256.clone();
-        new.local_size = old.local_size;
-        new.local_mtime = old.local_mtime.clone();
-        new.kind = old.kind;
-        new.logical_path = old.logical_path.clone();
-        state.db.upsert_object(new.clone()).map_err(ui_err)?;
-        if old.object_id != new.object_id {
-            state.db.delete_object_row(&old.object_id).map_err(ui_err)?;
-        }
-        if let Ok(roots) = state.db.list_sync_roots() {
-            for root in roots {
-                if let Ok(mut sync_state) = state.db.load_sync_state(&root.id) {
-                    let mut changed = false;
-                    for entry in sync_state.entries.values_mut() {
-                        if entry.object_id == old.object_id {
-                            entry.object_id = new.object_id.clone();
-                            changed = true;
+    .await;
+    let same_session = state.session_epoch.load(Ordering::SeqCst) == epoch
+        && signed_in_account(state) == account_id
+        && !account_id.is_empty();
+    if same_session {
+        for (old, mut new) in outcome.replaced.iter().cloned() {
+            new.local_path = old.local_path.clone();
+            new.local_sha256 = old.local_sha256.clone();
+            new.local_size = old.local_size;
+            new.local_mtime = old.local_mtime.clone();
+            new.kind = old.kind;
+            new.logical_path = old.logical_path.clone();
+            state.db.upsert_object(new.clone()).map_err(ui_err)?;
+            if old.object_id != new.object_id {
+                state.db.delete_object_row(&old.object_id).map_err(ui_err)?;
+            }
+            if let Ok(roots) = state.db.list_sync_roots() {
+                for root in roots {
+                    if let Ok(mut sync_state) = state.db.load_sync_state(&root.id) {
+                        let mut changed = false;
+                        for entry in sync_state.entries.values_mut() {
+                            if entry.object_id == old.object_id {
+                                entry.object_id = new.object_id.clone();
+                                changed = true;
+                            }
                         }
-                    }
-                    for remote in sync_state.remote.values_mut() {
-                        if remote.object_id == old.object_id {
-                            remote.object_id = new.object_id.clone();
-                            changed = true;
+                        for remote in sync_state.remote.values_mut() {
+                            if remote.object_id == old.object_id {
+                                remote.object_id = new.object_id.clone();
+                                changed = true;
+                            }
                         }
-                    }
-                    if changed {
-                        let _ = state.db.save_sync_state(&sync_state);
+                        if changed {
+                            let _ = state.db.save_sync_state(&sync_state);
+                        }
                     }
                 }
             }
         }
+        if let Ok(engine) = state.engine() {
+            let _ = engine.refresh().await;
+        }
     }
-    if let Ok(engine) = state.engine() {
-        let _ = engine.refresh().await;
+    if let Some(err) = outcome.stopped {
+        let partial = !outcome.replaced.is_empty();
+        if cancel.is_cancelled() || matches!(err, tessera_model::StoreError::Cancelled) {
+            return Err(if partial {
+                "Some files were optimized before this stopped.".into()
+            } else {
+                "Optimize storage was cancelled. Your files were left as they are.".into()
+            });
+        }
+        return Err(if partial {
+            "Some files were optimized before this stopped.".into()
+        } else {
+            "Couldn't optimize storage. Your files were left as they are.".into()
+        });
     }
     Ok(OptimizePreviewDto {
         nothing_to_do: true,

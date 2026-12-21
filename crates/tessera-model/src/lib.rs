@@ -49,10 +49,10 @@ pub use store::{
     UNREACHABLE_MESSAGE,
 };
 pub use optimize::{
-    apply_optimize_plan, balance_covers, build_optimize_plan, payback_phrase, OptimizePlan,
-    OptimizeRates,
+    apply_optimize_plan, balance_covers, build_optimize_plan, newest_layouts_by_path, payback_phrase,
+    uploads_allowed_for_optimize, OptimizeApplyOutcome, OptimizePlan, OptimizeRates,
 };
-pub use pack::{is_packable, plan_upload_batches, UploadBatch};
+pub use pack::{is_packable, plan_optimize_batches, plan_upload_batches, UploadBatch};
 pub use store::{ObjectLayout, ObjectStore, PackedFile, SlabSlice, StoreError};
 pub use sync::{
     SyncConflict, SyncMode, SyncRoot, SyncRootStatus, SyncSupervisor, LOW_BALANCE_PAUSE,

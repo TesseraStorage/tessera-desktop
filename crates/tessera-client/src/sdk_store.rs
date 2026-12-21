@@ -557,7 +557,9 @@ impl ObjectStore for SdkStore {
                         .as_ref()
                         .map(|m| m.size)
                         .unwrap_or(object.size() as i64),
-                    sha256: meta.map(|m| m.sha256).unwrap_or_default(),
+                    sha256: meta.as_ref().map(|m| m.sha256.clone()).unwrap_or_default(),
+                    machine: meta.as_ref().map(|m| m.machine.clone()).unwrap_or_default(),
+                    root: meta.map(|m| m.root).unwrap_or_default(),
                     slabs: object
                         .slabs()
                         .iter()
@@ -575,16 +577,24 @@ impl ObjectStore for SdkStore {
                 }
             }
         }
-        Ok(live
+        let live = live
             .into_iter()
             .filter(|(id, (_, updated))| deleted.get(id).map(|t| *t < *updated).unwrap_or(true))
-            .map(|(_, (layout, _))| layout)
-            .collect())
+            .map(|(_, row)| row)
+            .collect();
+        Ok(tessera_model::newest_layouts_by_path(live))
     }
 
     async fn object_ready(&self, object_id: &str, expected_size: u64) -> Result<bool, StoreError> {
         match self.sdk.object(&parse_id(object_id)?).await {
-            Ok(object) => Ok(expected_size == 0 || object.size() == expected_size || object.size() > 0),
+            Ok(object) => {
+                let size = object.size();
+                if expected_size == 0 {
+                    Ok(size == 0 || size == 1)
+                } else {
+                    Ok(size == expected_size)
+                }
+            }
             Err(err) if tessera_model::store::delete_already_gone(&err.to_string()) => Ok(false),
             Err(err) => Err(StoreError::Message(err.to_string())),
         }

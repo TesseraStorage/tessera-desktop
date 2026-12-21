@@ -231,6 +231,8 @@ pub struct Engine {
     parallel: Mutex<usize>,
     /// One catalog catch-up at a time. A second caller waits for that one.
     refresh_gate: tokio::sync::Mutex<()>,
+    /// When set, queued uploads wait so Optimize storage can rewrite files.
+    hold_uploads: AtomicBool,
 }
 
 impl Engine {
@@ -250,7 +252,13 @@ impl Engine {
             stop: CancellationToken::new(),
             parallel: Mutex::new(3),
             refresh_gate: tokio::sync::Mutex::new(()),
+            hold_uploads: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_hold_uploads(&self, hold: bool) {
+        self.hold_uploads.store(hold, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     /// How many uploads or downloads may run at once. Clamped to 1..=8.
@@ -1178,9 +1186,11 @@ impl Engine {
 
     fn claim_group(&self) -> Vec<Job> {
         let jobs = self.db.jobs().unwrap_or_default();
+        let hold_uploads = self.hold_uploads.load(Ordering::SeqCst);
         let queued: Vec<Job> = jobs
             .into_iter()
             .filter(|job| job.status == JobStatus::Queued)
+            .filter(|job| !(hold_uploads && job.direction == Direction::Upload))
             .collect();
         let Some(first) = queued.first().cloned() else {
             return Vec::new();
@@ -1280,6 +1290,14 @@ impl Engine {
             control.started.store(true, Ordering::SeqCst);
             prepared.push((job.clone(), control));
         }
+        prepared.retain(|(job, control)| {
+            if control.cancel.is_cancelled() {
+                self.finish_attempt(&job.id, control, JobStatus::Cancelled, None);
+                false
+            } else {
+                true
+            }
+        });
         if prepared.len() < 2 {
             for (job, _) in prepared {
                 self.execute(job).await;
@@ -1298,12 +1316,16 @@ impl Engine {
         let controls: Vec<Arc<Control>> = prepared.iter().map(|(_, control)| Arc::clone(control)).collect();
         let watcher = tokio::spawn(async move {
             loop {
-                if controls.iter().any(|control| control.cancel.is_cancelled()) {
+                if controls.iter().all(|control| control.cancel.is_cancelled()) {
                     watch_cancel.cancel();
                     watch_pause.resume();
                     return;
                 }
-                if controls.iter().all(|control| !control.pause.is_paused()) {
+                if controls
+                    .iter()
+                    .filter(|control| !control.cancel.is_cancelled())
+                    .all(|control| !control.pause.is_paused())
+                {
                     watch_pause.resume();
                 } else {
                     watch_pause.pause();
@@ -1314,8 +1336,19 @@ impl Engine {
         let result = self.run_packed_uploads(&prepared, &pause, &cancel).await;
         watcher.abort();
         for (job, control) in &prepared {
-            if control.cancel.is_cancelled() || cancel.is_cancelled() {
-                self.finish_attempt(&job.id, control, JobStatus::Cancelled, None);
+            if control.cancel.is_cancelled() {
+                let uploaded = self
+                    .db
+                    .jobs()
+                    .ok()
+                    .and_then(|jobs| jobs.into_iter().find(|row| row.id == job.id))
+                    .map(|row| row.status == JobStatus::Finishing || row.bytes_done >= row.bytes_total)
+                    .unwrap_or(false);
+                if result.is_ok() && uploaded {
+                    self.finish_attempt(&job.id, control, JobStatus::Done, None);
+                } else {
+                    self.finish_attempt(&job.id, control, JobStatus::Cancelled, None);
+                }
                 continue;
             }
             match &result {
@@ -1348,7 +1381,10 @@ impl Engine {
         }
         let mut files = Vec::new();
         let mut hashed_rows = Vec::new();
-        for (job, _) in prepared {
+        for (job, control) in prepared {
+            if control.cancel.is_cancelled() {
+                continue;
+            }
             let _ = self.db.set_progress(&job.id, 0, job.bytes_total);
             let local = PathBuf::from(&job.local_path);
             let hashed = metadata::hash_for_upload(&local)?;
@@ -1376,11 +1412,19 @@ impl Engine {
             });
             hashed_rows.push((hashed, meta));
         }
-        let db = Arc::clone(&self.db);
-        let ids: Vec<String> = prepared.iter().map(|(job, _)| job.id.clone()).collect();
-        let sizes: Vec<u64> = prepared
+        if files.is_empty() {
+            return Ok(());
+        }
+        let active: Vec<&Job> = prepared
             .iter()
-            .map(|(job, _)| job.bytes_total.max(0) as u64)
+            .filter(|(_, control)| !control.cancel.is_cancelled())
+            .map(|(job, _)| job)
+            .collect();
+        let db = Arc::clone(&self.db);
+        let ids: Vec<String> = active.iter().map(|job| job.id.clone()).collect();
+        let sizes: Vec<u64> = active
+            .iter()
+            .map(|job| job.bytes_total.max(0) as u64)
             .collect();
         let progress = Arc::new(move |done: u64, _total: u64| {
             let mut left = done;
@@ -1398,13 +1442,13 @@ impl Engine {
             .upload_packed(&files, progress, Arc::clone(pause), cancel)
             .await
             .map_err(map_store)?;
-        if records.len() != prepared.len() {
+        if records.len() != files.len() {
             return Err(EngineError::Blocked(
                 "The upload could not finish. Try again.".into(),
             ));
         }
-        for (((job, _), (hashed, _)), mut record) in
-            prepared.iter().zip(hashed_rows.into_iter()).zip(records)
+        for ((job, (hashed, _)), mut record) in
+            active.iter().zip(hashed_rows).zip(records)
         {
             record.local_sha256 = Some(hashed.sha256);
             record.local_size = Some(hashed.size);
@@ -1414,8 +1458,8 @@ impl Engine {
             self.db.upsert_object(record)?;
             let _ = self.db.set_progress(
                 &job.id,
-                hashed.size.max(0) as i64,
-                hashed.size.max(0) as i64,
+                hashed.size.max(0),
+                hashed.size.max(0),
             );
         }
         Ok(())
@@ -2497,6 +2541,46 @@ mod tests {
         wait_status(&engine, &ids[1], JobStatus::Done).await;
         assert!(engine.db.object_by_path("a.txt").unwrap().is_some());
         assert!(engine.db.object_by_path("b.txt").unwrap().is_some());
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_packed_file_does_not_cancel_the_other() {
+        let (engine, store, dir) = setup();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        let ids = engine
+            .enqueue_uploads(&[(a, "a.txt".into()), (b, "b.txt".into())])
+            .unwrap();
+        store.started.notified().await;
+        engine.cancel(&ids[0]).unwrap();
+        let releaser = Arc::clone(&store);
+        tokio::spawn(async move {
+            loop {
+                releaser.release.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        wait_status(&engine, &ids[1], JobStatus::Done).await;
+        let first = engine.db.job(&ids[0]).unwrap().unwrap().status;
+        assert!(first == JobStatus::Done || first == JobStatus::Cancelled);
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn held_uploads_wait_until_optimize_releases_them() {
+        let (engine, store, dir) = setup();
+        engine.set_hold_uploads(true);
+        let file = dir.path().join("held.txt");
+        std::fs::write(&file, b"held").unwrap();
+        let id = engine.enqueue_upload(&file, "held.txt").unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(engine.db.job(&id).unwrap().unwrap().status, JobStatus::Queued);
+        engine.set_hold_uploads(false);
+        store.release.notify_one();
+        wait_status(&engine, &id, JobStatus::Done).await;
         engine.stop();
     }
 

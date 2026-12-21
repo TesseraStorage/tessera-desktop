@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::ObjectRecord;
 use crate::metadata::FileMeta;
-use crate::pack::plan_upload_batches;
+use crate::metadata::hash_for_upload;
+use crate::pack::{plan_optimize_batches, stored_bytes_for_batches};
 use crate::paths::{self, SLAB_BYTES};
 use crate::pause::PauseGate;
 use crate::store::{ObjectLayout, ObjectStore, PackedFile, StoreError};
@@ -48,6 +49,14 @@ pub struct OptimizeFile {
     pub path: String,
     pub size: i64,
     pub sha256: String,
+    pub machine: String,
+    pub root: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OptimizeApplyOutcome {
+    pub replaced: Vec<(ObjectRecord, ObjectRecord)>,
+    pub stopped: Option<StoreError>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +159,8 @@ pub fn build_optimize_plan(objects: &[ObjectLayout], rates: OptimizeRates) -> Op
             path: object.path.clone(),
             size: object.size,
             sha256: object.sha256.clone(),
+            machine: object.machine.clone(),
+            root: object.root.clone(),
         });
         for slab in &object.slabs {
             if !slab.id.is_empty() {
@@ -160,13 +171,11 @@ pub fn build_optimize_plan(objects: &[ObjectLayout], rates: OptimizeRates) -> Op
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
     let now = now_slabs.len() as u64;
-    let after = if logical == 0 {
-        0
-    } else {
-        logical.div_ceil(SLAB_BYTES)
-    };
+    let sizes: Vec<u64> = files.iter().map(|file| file.size.max(0) as u64).collect();
+    let batches = plan_optimize_batches(&sizes);
     let stored_now = now.saturating_mul(SLAB_BYTES);
-    let stored_after = after.saturating_mul(SLAB_BYTES);
+    let stored_after = stored_bytes_for_batches(&sizes, &batches);
+    let after = stored_after.checked_div(SLAB_BYTES).unwrap_or(0);
     let saved = stored_now.saturating_sub(stored_after);
 
     if now == 0 || after >= now {
@@ -233,6 +242,36 @@ pub fn balance_covers(balance_usd: f64, cost_usd: f64) -> bool {
     balance_usd.is_finite() && cost_usd.is_finite() && balance_usd + 1e-12 >= cost_usd
 }
 
+/// Technical validation can still upload with a $0 balance. Match the CLI:
+/// a zero balance does not block Optimize storage when uploads are allowed.
+pub fn uploads_allowed_for_optimize(balance_usd: f64, cost_usd: f64, can_upload: bool) -> bool {
+    if !can_upload {
+        return false;
+    }
+    if balance_covers(balance_usd, cost_usd) {
+        return true;
+    }
+    balance_usd <= 0.0
+}
+
+/// Keep only the newest live object at each path.
+pub fn newest_layouts_by_path(
+    rows: Vec<(ObjectLayout, chrono::DateTime<chrono::Utc>)>,
+) -> Vec<ObjectLayout> {
+    let mut newest: HashMap<String, (ObjectLayout, chrono::DateTime<chrono::Utc>)> = HashMap::new();
+    for (layout, updated) in rows {
+        match newest.get(&layout.path) {
+            Some((_, prev)) if *prev >= updated => {}
+            _ => {
+                newest.insert(layout.path.clone(), (layout, updated));
+            }
+        }
+    }
+    let mut out: Vec<ObjectLayout> = newest.into_values().map(|(layout, _)| layout).collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
 pub fn reserved_optimize_path(path: &str) -> bool {
     paths::is_namespace(path, paths::TRASH_PREFIX) || paths::is_namespace(path, paths::VERSIONS_PREFIX)
 }
@@ -245,11 +284,22 @@ pub async fn apply_optimize_plan(
     plan: &OptimizePlan,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: &CancellationToken,
-) -> Result<Vec<(ObjectRecord, ObjectRecord)>, StoreError> {
+) -> OptimizeApplyOutcome {
     if plan.nothing_to_do {
-        return Ok(Vec::new());
+        return OptimizeApplyOutcome {
+            replaced: Vec::new(),
+            stopped: None,
+        };
     }
-    let tmp = tempfile_dir()?;
+    let tmp = match tempfile_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return OptimizeApplyOutcome {
+                replaced: Vec::new(),
+                stopped: Some(err),
+            };
+        }
+    };
     let result = apply_optimize_plan_in(store, catalog, plan, &tmp, progress, cancel).await;
     let _ = std::fs::remove_dir_all(&tmp);
     result
@@ -262,7 +312,7 @@ async fn apply_optimize_plan_in(
     tmp: &Path,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: &CancellationToken,
-) -> Result<Vec<(ObjectRecord, ObjectRecord)>, StoreError> {
+) -> OptimizeApplyOutcome {
     let by_id: HashMap<&str, &ObjectRecord> = catalog
         .iter()
         .map(|row| (row.object_id.as_str(), row))
@@ -272,7 +322,7 @@ async fn apply_optimize_plan_in(
         .iter()
         .map(|file| file.size.max(0) as u64)
         .collect();
-    let batches = plan_upload_batches(&sizes);
+    let batches = plan_optimize_batches(&sizes);
     let total = plan.logical_bytes.max(1);
     let mut done = 0u64;
     let mut replaced = Vec::new();
@@ -280,7 +330,10 @@ async fn apply_optimize_plan_in(
 
     for batch in batches {
         if cancel.is_cancelled() {
-            return Err(StoreError::Cancelled);
+            return OptimizeApplyOutcome {
+                replaced,
+                stopped: Some(StoreError::Cancelled),
+            };
         }
         let indexes = match batch {
             crate::pack::UploadBatch::Single(index) => vec![index],
@@ -289,13 +342,16 @@ async fn apply_optimize_plan_in(
         let mut downloaded: Vec<(OptimizeFile, ObjectRecord, PathBuf)> = Vec::new();
         for index in &indexes {
             let file = plan.files[*index].clone();
-            let record = by_id
-                .get(file.object_id.as_str())
-                .copied()
-                .cloned()
-                .ok_or_else(|| StoreError::Message("Couldn't read a stored file. Try again.".into()))?;
+            let Some(record) = by_id.get(file.object_id.as_str()).copied().cloned() else {
+                return OptimizeApplyOutcome {
+                    replaced,
+                    stopped: Some(StoreError::Message(
+                        "Couldn't read a stored file. Try again.".into(),
+                    )),
+                };
+            };
             let dest = tmp.join(format!("{}-{}", downloaded.len(), sanitize(&file.object_id)));
-            store
+            if let Err(err) = store
                 .download(
                     &record,
                     &dest,
@@ -303,7 +359,34 @@ async fn apply_optimize_plan_in(
                     Arc::clone(&pause),
                     cancel,
                 )
-                .await?;
+                .await
+            {
+                return OptimizeApplyOutcome {
+                    replaced,
+                    stopped: Some(err),
+                };
+            }
+            match hash_for_upload(&dest) {
+                Ok(hashed)
+                    if file.sha256.is_empty()
+                        || hashed.sha256 == file.sha256
+                        || (file.size == 0 && hashed.empty) => {}
+                Ok(_) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(StoreError::Message(
+                            "Storage could not be optimized. Your files were left as they are."
+                                .into(),
+                        )),
+                    };
+                }
+                Err(err) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(StoreError::Message(err.to_string())),
+                    };
+                }
+            }
             downloaded.push((file, record, dest));
         }
 
@@ -312,12 +395,12 @@ async fn apply_optimize_plan_in(
             .map(|(file, record, dest)| PackedFile {
                 job_id: format!("optimize-{}", file.object_id),
                 local: dest.clone(),
-                meta: meta_from_record(record),
+                meta: meta_from_parts(record, &file.machine, &file.root),
             })
             .collect();
 
         let uploaded = if packed_files.len() == 1 {
-            vec![store
+            match store
                 .upload(
                     &packed_files[0].job_id,
                     &packed_files[0].local,
@@ -326,52 +409,120 @@ async fn apply_optimize_plan_in(
                     Arc::clone(&pause),
                     cancel,
                 )
-                .await?]
+                .await
+            {
+                Ok(record) => vec![record],
+                Err(err) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(err),
+                    };
+                }
+            }
         } else {
-            store
+            match store
                 .upload_packed(
                     &packed_files,
                     Arc::clone(&progress),
                     Arc::clone(&pause),
                     cancel,
                 )
-                .await?
+                .await
+            {
+                Ok(records) => records,
+                Err(err) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(err),
+                    };
+                }
+            }
         };
 
         if uploaded.len() != downloaded.len() {
-            return Err(StoreError::Message(
-                "Storage could not be optimized. Your files were left as they are.".into(),
-            ));
+            return OptimizeApplyOutcome {
+                replaced,
+                stopped: Some(StoreError::Message(
+                    "Storage could not be optimized. Your files were left as they are.".into(),
+                )),
+            };
         }
 
-        for ((file, old, _), new) in downloaded.iter().zip(uploaded.iter()) {
-            if !store.object_ready(&new.object_id, file.size.max(0) as u64).await? {
-                return Err(StoreError::Message(
-                    "Storage could not be optimized. Your files were left as they are.".into(),
-                ));
+        for ((file, _, dest), new) in downloaded.iter().zip(uploaded.iter()) {
+            let ready = match store
+                .object_ready(&new.object_id, file.size.max(0) as u64)
+                .await
+            {
+                Ok(ready) => ready,
+                Err(err) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(err),
+                    };
+                }
+            };
+            if !ready {
+                return OptimizeApplyOutcome {
+                    replaced,
+                    stopped: Some(StoreError::Message(
+                        "Storage could not be optimized. Your files were left as they are.".into(),
+                    )),
+                };
             }
-            if new.size != 0 && file.size != 0 && new.size != file.size {
-                return Err(StoreError::Message(
-                    "Storage could not be optimized. Your files were left as they are.".into(),
-                ));
+            if let Ok(hashed) = hash_for_upload(dest) {
+                if !file.sha256.is_empty() && hashed.sha256 != file.sha256 && !(file.size == 0 && hashed.empty)
+                {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(StoreError::Message(
+                            "Storage could not be optimized. Your files were left as they are."
+                                .into(),
+                        )),
+                    };
+                }
             }
-            let _ = old;
         }
 
         // Every replacement in this batch is readable. Only now remove the old copies.
-        for ((_, old, _), new) in downloaded.iter().zip(uploaded.into_iter()) {
+        for ((file, old, _), new) in downloaded.iter().zip(uploaded) {
+            let current = match store.list_objects().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|row| row.remote_path == file.path || row.logical_path == file.path)
+                    .max_by(|a, b| a.remote_updated.cmp(&b.remote_updated)),
+                Err(err) => {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(err),
+                    };
+                }
+            };
+            if let Some(live) = current {
+                if live.object_id != old.object_id && live.object_id != new.object_id {
+                    // The file changed while this rewrite was running. Keep both copies.
+                    continue;
+                }
+            }
             if old.object_id != new.object_id {
-                store.delete(&old.object_id).await?;
+                if let Err(err) = store.delete(&old.object_id).await {
+                    return OptimizeApplyOutcome {
+                        replaced,
+                        stopped: Some(err),
+                    };
+                }
             }
             done = done.saturating_add(old.size.max(0) as u64);
             progress(done.min(total), total);
             replaced.push((old.clone(), new));
         }
     }
-    Ok(replaced)
+    OptimizeApplyOutcome {
+        replaced,
+        stopped: None,
+    }
 }
 
-fn meta_from_record(record: &ObjectRecord) -> FileMeta {
+fn meta_from_parts(record: &ObjectRecord, machine: &str, root: &str) -> FileMeta {
     FileMeta {
         name: paths::base_name(&record.remote_path).to_string(),
         path: record.remote_path.clone(),
@@ -384,8 +535,8 @@ fn meta_from_record(record: &ObjectRecord) -> FileMeta {
             .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
             .map(|stamp| stamp.with_timezone(&chrono::Utc))
             .unwrap_or_else(chrono::Utc::now),
-        machine: String::new(),
-        root: String::new(),
+        machine: machine.to_string(),
+        root: root.to_string(),
     }
 }
 
@@ -423,6 +574,8 @@ mod tests {
             path: path.into(),
             size,
             sha256: format!("h-{id}"),
+            machine: String::new(),
+            root: String::new(),
             slabs: slabs
                 .iter()
                 .map(|(slab, length)| SlabSlice {
@@ -508,6 +661,20 @@ mod tests {
         assert!(balance_covers(1.0, 0.0001));
         assert!(!balance_covers(0.000001, 0.01));
         assert!(!balance_covers(0.0, 0.01));
+        assert!(uploads_allowed_for_optimize(0.0, 0.01, true));
+        assert!(!uploads_allowed_for_optimize(0.0, 0.01, false));
+    }
+
+    #[test]
+    fn newest_live_object_wins_for_each_path() {
+        let older = layout("notes.txt", MB, "old", &[("s1", MB as u32)]);
+        let newer = layout("notes.txt", MB, "new", &[("s2", MB as u32)]);
+        let kept = newest_layouts_by_path(vec![
+            (older, chrono::Utc::now() - chrono::Duration::hours(1)),
+            (newer, chrono::Utc::now()),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].object_id, "new");
     }
 
     #[test]
@@ -520,6 +687,8 @@ mod tests {
         files: Mutex<HashMap<String, (ObjectRecord, Vec<u8>)>>,
         deletes: AtomicUsize,
         fail_upload: bool,
+        fail_after: AtomicUsize,
+        uploads_done: AtomicUsize,
         uploaded: Mutex<Vec<String>>,
     }
 
@@ -529,17 +698,19 @@ mod tests {
                 files: Mutex::new(rows.into_iter().map(|row| (row.0.object_id.clone(), row)).collect()),
                 deletes: AtomicUsize::new(0),
                 fail_upload: false,
+                fail_after: AtomicUsize::new(0),
+                uploads_done: AtomicUsize::new(0),
                 uploaded: Mutex::new(Vec::new()),
             }
         }
     }
 
-    fn record(id: &str, path: &str, size: i64) -> ObjectRecord {
+    fn record(id: &str, path: &str, size: i64, bytes: &[u8]) -> ObjectRecord {
         ObjectRecord {
             object_id: id.into(),
             remote_path: path.into(),
             logical_path: path.into(),
-            sha256: format!("h-{id}"),
+            sha256: crate::metadata::sha256_hex(bytes),
             size,
             mtime: Some("2026-12-01T00:00:00Z".into()),
             remote_updated: "2026-12-01T00:00:00Z".into(),
@@ -566,9 +737,14 @@ mod tests {
             if self.fail_upload {
                 return Err(StoreError::Message("upload failed".into()));
             }
+            let done = self.uploads_done.fetch_add(1, Ordering::SeqCst);
+            let fail_after = self.fail_after.load(Ordering::SeqCst);
+            if fail_after > 0 && done >= fail_after {
+                return Err(StoreError::Message("upload failed".into()));
+            }
             let bytes = std::fs::read(local).unwrap();
             progress(bytes.len() as u64, bytes.len() as u64);
-            let mut next = record(&format!("new-{}", meta.path), &meta.path, meta.size);
+            let mut next = record(&format!("new-{}", meta.path), &meta.path, meta.size, &bytes);
             next.sha256 = meta.sha256.clone();
             self.uploaded.lock().unwrap().push(next.object_id.clone());
             self.files
@@ -638,8 +814,8 @@ mod tests {
 
     #[tokio::test]
     async fn old_objects_stay_when_the_packed_upload_fails() {
-        let a = record("old-a", "a.txt", 4);
-        let b = record("old-b", "b.txt", 4);
+        let a = record("old-a", "a.txt", 4, b"aaaa");
+        let b = record("old-b", "b.txt", 4, b"bbbb");
         let store = TrackStore {
             fail_upload: true,
             ..TrackStore::with_files(vec![
@@ -654,12 +830,16 @@ mod tests {
                     path: a.remote_path.clone(),
                     size: a.size,
                     sha256: a.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
                 },
                 OptimizeFile {
                     object_id: b.object_id.clone(),
                     path: b.remote_path.clone(),
                     size: b.size,
                     sha256: b.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
                 },
             ],
             stored_bytes_now: 2 * SLAB_BYTES,
@@ -672,16 +852,17 @@ mod tests {
             nothing_to_do: false,
             reason: String::new(),
         };
-        let err = apply_optimize_plan(
+        let outcome = apply_optimize_plan(
             &store,
             &[a.clone(), b.clone()],
             &plan,
             Arc::new(|_, _| {}),
             &CancellationToken::new(),
         )
-        .await
-        .expect_err("upload should fail");
+        .await;
+        let err = outcome.stopped.expect("upload should fail");
         assert!(err.to_string().contains("upload failed") || err.to_string().contains("left as they are"));
+        assert!(outcome.replaced.is_empty());
         assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
         assert!(store.object_present("old-a").await.unwrap());
         assert!(store.object_present("old-b").await.unwrap());
@@ -689,8 +870,8 @@ mod tests {
 
     #[tokio::test]
     async fn old_objects_are_removed_only_after_replacements_are_ready() {
-        let a = record("old-a", "a.txt", 4);
-        let b = record("old-b", "b.txt", 4);
+        let a = record("old-a", "a.txt", 4, b"aaaa");
+        let b = record("old-b", "b.txt", 4, b"bbbb");
         let store = TrackStore::with_files(vec![
             (a.clone(), b"aaaa".to_vec()),
             (b.clone(), b"bbbb".to_vec()),
@@ -702,12 +883,16 @@ mod tests {
                     path: a.remote_path.clone(),
                     size: a.size,
                     sha256: a.sha256.clone(),
+                    machine: "desk".into(),
+                    root: "docs".into(),
                 },
                 OptimizeFile {
                     object_id: b.object_id.clone(),
                     path: b.remote_path.clone(),
                     size: b.size,
                     sha256: b.sha256.clone(),
+                    machine: "desk".into(),
+                    root: "docs".into(),
                 },
             ],
             stored_bytes_now: 2 * SLAB_BYTES,
@@ -720,19 +905,137 @@ mod tests {
             nothing_to_do: false,
             reason: String::new(),
         };
-        let replaced = apply_optimize_plan(
+        let outcome = apply_optimize_plan(
             &store,
             &[a.clone(), b.clone()],
             &plan,
             Arc::new(|_, _| {}),
             &CancellationToken::new(),
         )
-        .await
-        .unwrap();
-        assert_eq!(replaced.len(), 2);
+        .await;
+        assert!(outcome.stopped.is_none());
+        assert_eq!(outcome.replaced.len(), 2);
         assert_eq!(store.deletes.load(Ordering::SeqCst), 2);
         assert!(!store.object_present("old-a").await.unwrap());
         assert!(!store.object_present("old-b").await.unwrap());
         assert_eq!(store.uploaded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_later_batch_failure_keeps_completed_replacements() {
+        let a = record("old-a", "a.txt", 4, b"aaaa");
+        let b = record("old-b", "b.txt", 4, b"bbbb");
+        let c = record("old-c", "c.txt", 4, b"cccc");
+        let store = TrackStore {
+            fail_after: AtomicUsize::new(2),
+            ..TrackStore::with_files(vec![
+                (a.clone(), b"aaaa".to_vec()),
+                (b.clone(), b"bbbb".to_vec()),
+                (c.clone(), b"cccc".to_vec()),
+            ])
+        };
+        let plan = OptimizePlan {
+            files: vec![
+                OptimizeFile {
+                    object_id: a.object_id.clone(),
+                    path: a.remote_path.clone(),
+                    size: 20 * MB,
+                    sha256: a.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
+                },
+                OptimizeFile {
+                    object_id: b.object_id.clone(),
+                    path: b.remote_path.clone(),
+                    size: 20 * MB,
+                    sha256: b.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
+                },
+                OptimizeFile {
+                    object_id: c.object_id.clone(),
+                    path: c.remote_path.clone(),
+                    size: 20 * MB,
+                    sha256: c.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
+                },
+            ],
+            stored_bytes_now: 3 * SLAB_BYTES,
+            stored_bytes_after: SLAB_BYTES,
+            saved_bytes: 2 * SLAB_BYTES,
+            logical_bytes: 12,
+            cost_one_off_usd: 0.01,
+            savings_per_month_usd: 0.001,
+            payback_months: 10.0,
+            nothing_to_do: false,
+            reason: String::new(),
+        };
+        let outcome = apply_optimize_plan(
+            &store,
+            &[a.clone(), b.clone(), c.clone()],
+            &plan,
+            Arc::new(|_, _| {}),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(outcome.stopped.is_some());
+        assert_eq!(outcome.replaced.len(), 2);
+        assert!(!store.object_present("old-a").await.unwrap());
+        assert!(!store.object_present("old-b").await.unwrap());
+        assert!(store.object_present("old-c").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_hash_mismatch_does_not_delete_the_old_copy() {
+        let mut a = record("old-a", "a.txt", 4, b"aaaa");
+        a.sha256 = "deadbeef".into();
+        let b = record("old-b", "b.txt", 4, b"bbbb");
+        let store = TrackStore::with_files(vec![
+            (a.clone(), b"aaaa".to_vec()),
+            (b.clone(), b"bbbb".to_vec()),
+        ]);
+        let plan = OptimizePlan {
+            files: vec![
+                OptimizeFile {
+                    object_id: a.object_id.clone(),
+                    path: a.remote_path.clone(),
+                    size: a.size,
+                    sha256: a.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
+                },
+                OptimizeFile {
+                    object_id: b.object_id.clone(),
+                    path: b.remote_path.clone(),
+                    size: b.size,
+                    sha256: b.sha256.clone(),
+                    machine: String::new(),
+                    root: String::new(),
+                },
+            ],
+            stored_bytes_now: 2 * SLAB_BYTES,
+            stored_bytes_after: SLAB_BYTES,
+            saved_bytes: SLAB_BYTES,
+            logical_bytes: 8,
+            cost_one_off_usd: 0.01,
+            savings_per_month_usd: 0.001,
+            payback_months: 10.0,
+            nothing_to_do: false,
+            reason: String::new(),
+        };
+        let outcome = apply_optimize_plan(
+            &store,
+            &[a.clone(), b.clone()],
+            &plan,
+            Arc::new(|_, _| {}),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(outcome.stopped.is_some());
+        assert!(outcome.replaced.is_empty());
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+        assert!(store.object_present("old-a").await.unwrap());
+        assert!(store.object_present("old-b").await.unwrap());
     }
 }

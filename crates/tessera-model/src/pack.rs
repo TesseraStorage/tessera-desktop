@@ -65,6 +65,88 @@ pub fn is_packable(size: u64) -> bool {
     size < SLAB_BYTES
 }
 
+/// Plan rewrite batches for Optimize storage.
+///
+/// Large files keep their own packed stream, and small files fill the unused
+/// tail of that stream before leftover small files share later batches.
+pub fn plan_optimize_batches(sizes: &[u64]) -> Vec<UploadBatch> {
+    if sizes.len() < 2 {
+        return sizes
+            .iter()
+            .enumerate()
+            .map(|(index, _)| UploadBatch::Single(index))
+            .collect();
+    }
+    let mut used = vec![false; sizes.len()];
+    let mut batches = Vec::new();
+    for (index, size) in sizes.iter().copied().enumerate() {
+        if size < SLAB_BYTES {
+            continue;
+        }
+        used[index] = true;
+        let mut group = vec![index];
+        let mut filled = size;
+        for (small_index, small) in sizes.iter().copied().enumerate() {
+            if used[small_index] || small >= SLAB_BYTES {
+                continue;
+            }
+            let room = match filled % SLAB_BYTES {
+                0 => 0,
+                rem => SLAB_BYTES - rem,
+            };
+            if room == 0 || small > room {
+                continue;
+            }
+            used[small_index] = true;
+            group.push(small_index);
+            filled = filled.saturating_add(small);
+        }
+        if group.len() == 1 {
+            batches.push(UploadBatch::Single(index));
+        } else {
+            batches.push(UploadBatch::Packed(group));
+        }
+    }
+    let leftover: Vec<usize> = used
+        .iter()
+        .enumerate()
+        .filter(|(_, taken)| !**taken)
+        .map(|(index, _)| index)
+        .collect();
+    let leftover_sizes: Vec<u64> = leftover.iter().map(|index| sizes[*index]).collect();
+    for batch in plan_upload_batches(&leftover_sizes) {
+        match batch {
+            UploadBatch::Single(index) => batches.push(UploadBatch::Single(leftover[index])),
+            UploadBatch::Packed(indexes) => {
+                batches.push(UploadBatch::Packed(
+                    indexes.into_iter().map(|index| leftover[index]).collect(),
+                ));
+            }
+        }
+    }
+    batches
+}
+
+/// Stored bytes those batches will occupy after the rewrite.
+pub fn stored_bytes_for_batches(sizes: &[u64], batches: &[UploadBatch]) -> u64 {
+    let mut blocks = 0u64;
+    for batch in batches {
+        let bytes = match batch {
+            UploadBatch::Single(index) => sizes.get(*index).copied().unwrap_or(0),
+            UploadBatch::Packed(indexes) => indexes
+                .iter()
+                .map(|index| sizes.get(*index).copied().unwrap_or(0))
+                .sum(),
+        };
+        if bytes == 0 {
+            blocks = blocks.saturating_add(1);
+        } else {
+            blocks = blocks.saturating_add(bytes.div_ceil(SLAB_BYTES));
+        }
+    }
+    blocks.saturating_mul(SLAB_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +212,24 @@ mod tests {
             plan_upload_batches(&[0, 0, 8]),
             vec![UploadBatch::Packed(vec![0, 1, 2])]
         );
+    }
+
+    #[test]
+    fn optimize_packs_a_large_file_tail_with_a_small_file() {
+        let sizes = vec![50 * MB, MB];
+        let batches = plan_optimize_batches(&sizes);
+        assert_eq!(batches, vec![UploadBatch::Packed(vec![0, 1])]);
+        assert_eq!(stored_bytes_for_batches(&sizes, &batches), 2 * SLAB_BYTES);
+    }
+
+    #[test]
+    fn optimize_preview_matches_solo_large_files_when_nothing_fits_the_tail() {
+        let sizes = vec![50 * MB, 35 * MB];
+        let batches = plan_optimize_batches(&sizes);
+        assert_eq!(
+            batches,
+            vec![UploadBatch::Single(0), UploadBatch::Single(1)]
+        );
+        assert_eq!(stored_bytes_for_batches(&sizes, &batches), 3 * SLAB_BYTES);
     }
 }

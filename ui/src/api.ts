@@ -284,9 +284,9 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
             summary: "",
             uploads_line: "Uploads: allowed now, no top-up needed",
           },
-          stored_bytes: storedAfterOptimize ? 41_943_040 : 125_829_120,
-          raw_bytes: 84_000_000,
-          network_bytes: storedAfterOptimize ? 125_829_120 : 377_487_360,
+          stored_bytes: storedAfterOptimize ? 41_943_040 : 209_715_200,
+          raw_bytes: 25_165_824,
+          network_bytes: storedAfterOptimize ? 125_829_120 : 629_145_600,
           storage_daily_usd: "0.0042",
           days_left: 12497,
           standing: "Account in good standing. Balance $99.16. As a reminder, Tessera recommends keeping at least 30 to 60 days of usage. Storage is charged continuously.",
@@ -305,9 +305,9 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
           summary: "Technical validation: upload used; your one download is still available. Balance stays $0.00. Top up to upload again.",
           uploads_line: "Uploads are paused until you top up.",
         },
-        stored_bytes: 125_829_120,
-        raw_bytes: 84_000_000,
-        network_bytes: 377_487_360,
+        stored_bytes: 209_715_200,
+        raw_bytes: 25_165_824,
+        network_bytes: 629_145_600,
         storage_daily_usd: "0.0042",
         days_left: 18.2,
         standing: "Account in good standing. Balance $0.00. As a reminder, Tessera recommends keeping at least 30 to 60 days of usage. Storage is charged continuously.",
@@ -649,6 +649,7 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       return optimizePreview() as T;
     case "optimize_run":
       if (optimizeScene === "low") throw new Error("Add funds before optimizing storage.");
+      await new Promise((resolve) => setTimeout(resolve, 700));
       optimizeScene = "done";
       storedAfterOptimize = true;
       return {

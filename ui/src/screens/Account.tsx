@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { Info, Loader2, Pencil } from "lucide-react";
 import { invoke } from "../api";
 import { ExplainRow } from "../components/Explain";
@@ -142,6 +142,14 @@ function UsernameField({
   );
 }
 
+export type OptimizeUi = {
+  preview: OptimizePreview | null;
+  checking: boolean;
+  running: boolean;
+  error: string | null;
+  doneMessage: string | null;
+};
+
 export function AccountScreen({
   account,
   version,
@@ -149,6 +157,8 @@ export function AccountScreen({
   onRefresh,
   onCheckUpdates,
   onUsername,
+  optimize,
+  onOptimize,
 }: {
   account: Account;
   version: string;
@@ -156,55 +166,57 @@ export function AccountScreen({
   onRefresh: () => void;
   onCheckUpdates: () => void;
   onUsername: (name: string, billingId: string) => void;
+  optimize: OptimizeUi;
+  onOptimize: (next: OptimizeUi) => void;
 }) {
   const daily = formatUsd(account.storage_daily_usd);
   const broke = !balanceAboveZero(account.balance_display);
   const banner = plainGateBanner(account.gate.summary, account.gate.can_upload, account.gate.can_download);
-  const [preview, setPreview] = useState<OptimizePreview | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [optimizeError, setOptimizeError] = useState<string | null>(null);
-  const [doneMessage, setDoneMessage] = useState<string | null>(null);
+  const { preview, checking, running, error: optimizeError, doneMessage } = optimize;
 
   async function openOptimize() {
     if (checking || running) return;
-    setOptimizeError(null);
-    setDoneMessage(null);
-    setChecking(true);
+    onOptimize({ ...optimize, error: null, doneMessage: null, checking: true });
     try {
       const next = await invoke<OptimizePreview>("optimize_preview");
-      setPreview(next);
+      onOptimize({ preview: next, checking: false, running: false, error: null, doneMessage: null });
     } catch {
-      setOptimizeError("Couldn't check your stored files. Try again.");
-    } finally {
-      setChecking(false);
+      onOptimize({
+        preview: null,
+        checking: false,
+        running: false,
+        error: "Couldn't check your stored files. Try again.",
+        doneMessage: null,
+      });
     }
   }
 
   async function confirmOptimize() {
     if (!preview?.can_confirm || running) return;
-    setRunning(true);
-    setOptimizeError(null);
+    onOptimize({ ...optimize, running: true, error: null });
     try {
       const next = await invoke<OptimizePreview>("optimize_run");
-      setPreview(null);
-      setDoneMessage(next.message || "Storage is optimized. Your files now use less space.");
+      onOptimize({
+        preview: null,
+        checking: false,
+        running: false,
+        error: null,
+        doneMessage: next.message || "Storage is optimized. Your files now use less space.",
+      });
       onRefresh();
     } catch (err) {
       const text = typeof err === "string" ? err : "Couldn't optimize storage. Your files were left as they are.";
-      setOptimizeError(text);
-    } finally {
-      setRunning(false);
+      onOptimize({ ...optimize, preview, running: false, error: text });
     }
   }
 
-  function closeOptimize() {
+  const closeOptimize = useCallback(() => {
     if (running) {
       void invoke("optimize_cancel");
       return;
     }
-    setPreview(null);
-  }
+    onOptimize({ ...optimize, preview: null });
+  }, [running, optimize, onOptimize]);
 
   return (
     <div className="content account">
@@ -306,7 +318,7 @@ export function AccountScreen({
             ) : (
               <>
                 <p className="lede">Small files can share space so Stored goes down.</p>
-                <dl>
+                <dl className="optimize-summary">
                   <dt>Stored</dt>
                   <dd>{spaceLine(preview)}</dd>
                   <dt>Space saved</dt>
@@ -333,8 +345,8 @@ export function AccountScreen({
                   Optimize storage
                 </button>
               )}
-              <button className="btn" onClick={closeOptimize} disabled={running}>
-                {preview.nothing_to_do ? "Close" : "Cancel"}
+              <button className="btn" onClick={closeOptimize}>
+                {preview.nothing_to_do ? "Close" : running ? "Stop" : "Cancel"}
               </button>
             </div>
           </div>
