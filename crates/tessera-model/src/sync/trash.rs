@@ -1,7 +1,9 @@
 //! Move a local file to the OS trash, with a reserved staging folder fallback.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
 
 use super::paths::LOCAL_TRASH_DIR;
 

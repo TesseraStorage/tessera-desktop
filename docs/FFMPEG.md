@@ -10,7 +10,7 @@ The bundled file is named `tessera-ffmpeg-<target>`, never `ffmpeg` or `ffprobe`
 
 | Target | Build |
 |---|---|
-| Linux x64 and arm64 | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) `n8.1` LGPL tarball (`--enable-gpl` is not set). The tag is named `latest`; the checksum fails closed if the bytes change. |
+| Linux x64 and arm64 | [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) `n8.1` LGPL tarball (`--enable-gpl` is not set). The checksum fails closed if the bytes change. |
 | Windows x64 | [mt-mograph/ffmpeg-lgpl](https://github.com/mt-mograph/ffmpeg-lgpl) 8.1.2, built without `--enable-gpl`, `--enable-nonfree`, or `--enable-version3`. |
 | Windows ARM | The same x64 binary. It is not a native ARM ffmpeg. |
 | macOS arm64 and x64 | mt-mograph/ffmpeg-lgpl 8.1.2 static gzip for that architecture. BtbN does not publish macOS builds. |
