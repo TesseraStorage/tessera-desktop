@@ -25,6 +25,12 @@ jobs:
       - name: System packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libssl-dev libdbus-1-dev xvfb
+      - name: ffmpeg
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: ffmpeg
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y
       - name: Rust tests
         run: cargo test -p tessera-model -p tessera-billing -p tessera-client && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
       - name: Clippy
