@@ -1,0 +1,15 @@
+{
+  "name": "backup mode keeps the remote copy after a local delete",
+  "mode": "backup",
+  "remote": {
+    "keep.txt": { "content": "remote stays" }
+  },
+  "synced": {
+    "keep.txt": { "content": "remote stays" }
+  },
+  "deleted_local": ["keep.txt"],
+  "expect": {
+    "ops_absent": ["delete-remote keep.txt"],
+    "remote": { "keep.txt": "remote stays" }
+  }
+}

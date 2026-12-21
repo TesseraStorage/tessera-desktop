@@ -1138,6 +1138,24 @@ kbd {
 .form-stack .help { margin-bottom: 20px; }
 .form-stack input[type="number"] { width: 96px; height: 40px; font-size: 16px; }
 .btn.danger-fill { background: var(--danger); color: white; border-color: transparent; }
+.sync-screen { max-width: 880px; }
+.sync-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 18px; }
+.sync-head h1 { margin: 0 0 6px; }
+.sync-empty { display: grid; justify-items: start; gap: 8px; color: var(--muted); padding: 28px 0; }
+.sync-list, .sync-conflicts ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+.sync-card, .sync-conflicts li {
+  display: flex; justify-content: space-between; gap: 16px; align-items: flex-start;
+  border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; background: var(--raised);
+}
+.sync-card p, .sync-conflicts p { margin: 4px 0 0; }
+.sync-status { font-size: 13px; }
+.sync-status.warn { color: var(--warn-ink); }
+.sync-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.sync-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.sync-conflicts { margin-top: 28px; }
+.sync-conflicts h2 { font-size: 16px; margin: 0 0 6px; }
+.prompt .row { margin-bottom: 12px; }
+.prompt .row input { flex: 1; }
 .page-title { max-width: 880px; }
 .queue header button.collapse { margin-left: 0; text-transform: none; letter-spacing: 0; border: 0; background: transparent; color: inherit; padding: 0; }
 @media (max-width: 1100px) {

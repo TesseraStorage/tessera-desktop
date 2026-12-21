@@ -15,7 +15,7 @@ import { readDropFolder } from "../drop";
 import { currentFolder, openFolder, watchFolder, watchLibrary } from "../library";
 import { FolderGlyph } from "./FolderGlyph";
 
-type View = "files" | "trash" | "account" | "settings";
+type View = "files" | "sync" | "trash" | "account" | "settings";
 
 function dragPaths(event: DragEvent): string[] {
   const fromEvent = readDragPaths(event.dataTransfer.getData(INTERNAL_DRAG));

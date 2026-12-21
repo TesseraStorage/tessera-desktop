@@ -1,5 +1,5 @@
-//! Local folder walk used by uploads. A future sync loop can use the same
-//! filter so ignored files never enter the transfer engine.
+//! Local folder walk used by uploads. Folder sync uses the same ignore names
+//! so junk files never enter the transfer engine.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,8 @@ impl Ignore {
             ".git/",
             ".svn/",
             ".hg/",
+            "node_modules/",
+            ".tesseraignore",
         ] {
             ig.add(pattern);
         }

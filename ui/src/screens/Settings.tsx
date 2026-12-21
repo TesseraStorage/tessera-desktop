@@ -47,6 +47,25 @@ export function SettingsScreen({ settings, onChange }: { settings: Settings; onC
         onChange={(e) => onChange({ ...settings, parallel: Math.min(8, Math.max(1, Number(e.target.value) || 1)) })}
       />
       <p className="lede">Uploads and downloads share one queue. This is how many of them run together.</p>
+      <h2>This computer</h2>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.keep_running)}
+          onChange={(event) => onChange({ ...settings, keep_running: event.target.checked })}
+        />
+        Keep Tessera running in the background
+      </label>
+      <p className="lede">Closing the window leaves folder sync running. Open Tessera again from the tray or menu bar.</p>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.start_at_login)}
+          onChange={(event) => onChange({ ...settings, start_at_login: event.target.checked })}
+        />
+        Open Tessera when I sign in
+      </label>
+      <p className="lede">Tessera starts with this computer so synced folders stay up to date.</p>
       <h2>Shortcuts</h2>
       <p className="shortcuts">
         <span><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd> search</span>

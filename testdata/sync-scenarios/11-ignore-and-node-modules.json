@@ -1,0 +1,16 @@
+{
+  "name": ".tesseraignore and node_modules stay local",
+  "ignore_file": "secret.txt\n",
+  "local": {
+    "keep.txt": { "content": "keep me" },
+    "secret.txt": { "content": "hidden" },
+    "node_modules/pkg/index.js": { "content": "module" },
+    ".tesseraignore": { "content": "secret.txt\n" }
+  },
+  "expect": {
+    "ops_contain": ["upload keep.txt"],
+    "ops_absent": ["secret.txt", "node_modules", ".tesseraignore"],
+    "remote": { "keep.txt": "keep me" },
+    "remote_absent": ["secret.txt", "node_modules/pkg/index.js", ".tesseraignore"]
+  }
+}

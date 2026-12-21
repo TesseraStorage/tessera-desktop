@@ -1,0 +1,22 @@
+{
+  "name": "concurrent edit keeps both copies",
+  "now": "2026-12-21T12:00:00Z",
+  "machine": "testhost",
+  "policy": "keep-both",
+  "local": {
+    "shared.txt": { "content": "local edit", "mtime": "2026-12-21T12:00:00Z" }
+  },
+  "remote": {
+    "shared.txt": { "content": "remote edit", "mtime": "2026-12-21T11:00:00Z", "machine": "peer" }
+  },
+  "synced": {
+    "shared.txt": { "content": "base content" }
+  },
+  "expect": {
+    "ops_contain": ["conflict-local shared.txt", "upload shared.txt"],
+    "local": { "shared.txt": "local edit" },
+    "local_contains": ["shared (conflict testhost 2026-12-21).txt"],
+    "remote": { "shared.txt": "local edit" },
+    "remote_contains": ["shared (conflict testhost 2026-12-21).txt"]
+  }
+}

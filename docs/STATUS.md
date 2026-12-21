@@ -20,14 +20,14 @@ Updated for the initial desktop app.
 
 ## Tested
 
-- `cargo test -p tessera-model` covers range math, the cache, prefetch cancellation, the thumbnail prefix, auth state, the balance gate, the transfer queue, fast-start relocation, and an HTTP streaming test with ffmpeg-generated MP4 and MKV samples.
+- `cargo test -p tessera-model` covers range math, the cache, prefetch cancellation, the thumbnail prefix, auth state, the balance gate, the transfer queue, fast-start relocation, an HTTP streaming test with ffmpeg-generated MP4 and MKV samples, and the shared folder-sync scenarios.
 - `cargo test -p tessera-billing` covers the signup challenge, the recovery-key vectors, and the account request shapes against a local server.
 - `cargo test -p tessera-client --lib` and `cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib` cover the storage client.
 - `npm --prefix ui test`, typecheck, lint, and the Playwright smoke test.
 
 ## Not done
 
-- Folder sync is not implemented. There is no watched folder.
+- Folder sync keeps chosen folders on this computer in step with Tessera. You can add more than one folder, pause a folder, and choose two-way sync, backup only, or download only. A file edited in two places is kept twice. Uploads wait when the balance is too low, and downloads still run.
 - Builds are unsigned. See `docs/SIGNING.md`. Pushes to `main` and version tags produce an x86_64 `.deb`, `.rpm`, and AppImage, a macOS 26 DMG for Apple Silicon and one for Intel, and a Windows NSIS installer. Pull requests build the tests and one `.deb`. Linux packages are built on Ubuntu 24.04 so the AppImage runs on that release. An AppImage built on a newer Ubuntu asks for a newer glibc and does not start on Ubuntu 24.04. macOS and Windows jobs launch the built app with `--self-test`. On macOS, the disk image is what remains after the build, so the job checks the ffmpeg program inside that image.
 - Windows on ARM reuses the x64 LGPL ffmpeg binary. It is not a native ARM build.
 - `tessera list` still shows `.tessera-thumbs` objects and empty-folder placeholders under `.tessera-folders/v1/`. This app hides both. The command-line tool only hides `.tessera-trash` and `.tessera-versions`. Hiding the other two there would be a change to that tool, not to this app.

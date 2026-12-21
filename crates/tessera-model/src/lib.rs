@@ -3,8 +3,7 @@
 //! The database in [`db`] is the single local record of files (remote path,
 //! content hash, version, and local path when this machine has the bytes).
 //! [`engine`] uploads and downloads through [`store::ObjectStore`]. Folder
-//! sync is not implemented; it would enqueue the same jobs and read the same
-//! rows. See `docs/ARCHITECTURE.md`.
+//! sync lives in [`sync`] and uses the same store. See `docs/ARCHITECTURE.md`.
 
 pub mod auth;
 pub mod auth_wait;
@@ -24,6 +23,7 @@ pub mod range_math;
 pub mod server;
 pub mod source;
 pub mod store;
+pub mod sync;
 pub mod walk;
 
 pub use auth::{AuthError, Phase, Session};
@@ -47,3 +47,6 @@ pub use store::{
     UNREACHABLE_MESSAGE,
 };
 pub use store::{ObjectStore, StoreError};
+pub use sync::{
+    SyncConflict, SyncMode, SyncRoot, SyncRootStatus, SyncSupervisor, LOW_BALANCE_PAUSE,
+};

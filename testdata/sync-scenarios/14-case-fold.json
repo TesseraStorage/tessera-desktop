@@ -1,0 +1,12 @@
+{
+  "name": "case-only differences do not create a second file on case-insensitive systems",
+  "local": {
+    "Readme.txt": { "content": "same notes" }
+  },
+  "remote": {
+    "README.txt": { "content": "same notes" }
+  },
+  "expect": {
+    "ops_absent": ["conflict"]
+  }
+}

@@ -2,18 +2,18 @@
   "note": "LGPL builds only. Checksums are of the downloaded archive, verified before extract. Binaries are not committed.",
   "targets": {
     "x86_64-unknown-linux-gnu": {
-      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-06-12-40/ffmpeg-n8.1.4-4-g49be4137df-linux64-lgpl-8.1.tar.xz",
-      "sha256": "9740b38685700d9d66cee90398c201d1905839d4d0fc3f0f3af35fa89fb92425",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-21-12-44/ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-8.1.tar.xz",
+      "sha256": "86935fe33967a861598b7627e301bbd5b4015c93879ecbca1d8419381ec038f0",
       "format": "tar.xz",
       "license": "LGPL-2.1-or-later",
-      "publisher": "BtbN/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-06-12-40 (no --enable-gpl)"
+      "publisher": "FFmpeg-Builds/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-21-12-44 (no --enable-gpl)"
     },
     "aarch64-unknown-linux-gnu": {
-      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-06-12-40/ffmpeg-n8.1.4-4-g49be4137df-linuxarm64-lgpl-8.1.tar.xz",
-      "sha256": "c2fdfb54f8c4cd57339dbdc22fc85a0fcbedb2dcae3878cac522507d02093773",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-21-12-44/ffmpeg-n8.1.4-43-gfc652537fd-linuxarm64-lgpl-8.1.tar.xz",
+      "sha256": "87a5638197e31db035796e3a7d4eb2bbe6b1c44136fd234a060a16fe8ea8f612",
       "format": "tar.xz",
       "license": "LGPL-2.1-or-later",
-      "publisher": "BtbN/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-06-12-40 (no --enable-gpl)"
+      "publisher": "FFmpeg-Builds/FFmpeg-Builds n8.1.4 lgpl autobuild-2026-12-21-12-44 (no --enable-gpl)"
     },
     "x86_64-pc-windows-msvc": {
       "url": "https://github.com/mt-mograph/ffmpeg-lgpl/releases/download/8.1.2/ffmpeg-win32-x64.gz",

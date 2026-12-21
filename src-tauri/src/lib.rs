@@ -1,5 +1,6 @@
 //! Tauri shell. Account calls match the CLI. File transfers go through the
-//! shared engine and the local database. Folder sync is not started here.
+//! shared engine and the local database. Folder sync runs in the background
+//! after sign-in.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use tessera_model::ObjectStore;
 use tessera_model::{auth_diagnostics, plain_window_error, AuthDeadline};
 use tessera_model::{
     gate_from_account, BulkProgress, Database, Engine, EngineError, ObjectKind, ObjectRecord,
-    Session, StreamServer, TransferGate,
+    Session, StreamServer, SyncSupervisor, TransferGate,
 };
 use tessera_storage::generate_recovery_phrase;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +48,7 @@ struct Desktop {
     /// The name this computer showed before the latest username save.
     /// A profile read that still has this older name does not replace the save.
     name_replaced: Mutex<Option<String>>,
+    sync: Arc<SyncSupervisor>,
 }
 
 #[derive(Serialize)]
@@ -168,6 +170,12 @@ struct Settings {
     /// Whether selecting one file shows the details panel. Remembered across launches.
     #[serde(default = "default_details")]
     details: bool,
+    /// Keep the app running after the window is closed.
+    #[serde(default)]
+    keep_running: bool,
+    /// Open Tessera when this computer starts.
+    #[serde(default)]
+    start_at_login: bool,
 }
 
 fn default_parallel() -> u32 {
@@ -185,6 +193,8 @@ impl Default for Settings {
             thumbnails: "remote".into(),
             parallel: default_parallel(),
             details: default_details(),
+            keep_running: false,
+            start_at_login: false,
         }
     }
 }
@@ -194,6 +204,7 @@ impl Desktop {
         let root = dirs::data_dir().ok_or("no data directory")?.join("Tessera");
         fs::create_dir_all(root.join("cache")).map_err(ui_err)?;
         let db = Arc::new(Database::open(&root.join("library.db")).map_err(ui_err)?);
+        let sync = SyncSupervisor::new(Arc::clone(&db), machine_name());
         Ok(Self {
             root,
             db,
@@ -205,6 +216,7 @@ impl Desktop {
             ffmpeg: Mutex::new(find_ffmpeg()),
             display_name: Mutex::new(String::new()),
             name_replaced: Mutex::new(None),
+            sync,
         })
     }
 
@@ -327,7 +339,9 @@ impl Desktop {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(account) = account_now {
-            engine.set_gate(gate_from_account(&account));
+            let gate = gate_from_account(&account);
+            engine.set_gate(gate.clone());
+            self.sync.set_gate(gate);
         }
         let billing_for_gate = billing.clone();
         engine.set_gate_refresh(move || {
@@ -346,6 +360,8 @@ impl Desktop {
         tokio::spawn(async move {
             let _ = refresher.refresh().await;
         });
+        self.sync.attach_store(store.clone());
+        self.sync.start();
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         *self.display_name.lock().unwrap_or_else(|e| e.into_inner()) = saved.display_name.clone();
@@ -358,6 +374,8 @@ impl Desktop {
     }
 
     fn logout_local(&self) {
+        self.sync.stop();
+        self.sync.detach_store();
         if let Some(engine) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             engine.stop();
         }
@@ -510,6 +528,7 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
     if let Ok(engine) = state.engine() {
         engine.set_gate(gate.clone());
     }
+    state.sync.set_gate(gate.clone());
     Ok(AccountDto {
         billing_id: value
             .get("billing_id")
@@ -1488,7 +1507,7 @@ fn settings_get(state: State<Desktop>) -> Settings {
 }
 
 #[tauri::command]
-fn settings_set(state: State<Desktop>, settings: Settings) -> Result<Settings, String> {
+fn settings_set(app: AppHandle, state: State<Desktop>, settings: Settings) -> Result<Settings, String> {
     fs::write(
         state.root.join("settings.json"),
         serde_json::to_vec_pretty(&settings).map_err(ui_err)?,
@@ -1502,7 +1521,87 @@ fn settings_set(state: State<Desktop>, settings: Settings) -> Result<Settings, S
     {
         engine.set_parallel(settings.parallel);
     }
+    apply_autostart(&app, settings.start_at_login);
     Ok(settings)
+}
+
+fn apply_autostart(app: &AppHandle, enabled: bool) {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    if enabled {
+        let _ = manager.enable();
+    } else {
+        let _ = manager.disable();
+    }
+}
+
+#[tauri::command]
+async fn pick_sync_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |dir| {
+        let _ = tx.send(dir);
+    });
+    let picked = rx.await.map_err(ui_err)?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn sync_status(state: State<Desktop>) -> Result<Vec<tessera_model::SyncRootStatus>, String> {
+    Ok(state.sync.statuses())
+}
+
+#[tauri::command]
+fn sync_conflicts(state: State<Desktop>) -> Result<Vec<tessera_model::SyncConflict>, String> {
+    Ok(state.sync.conflicts())
+}
+
+#[tauri::command]
+fn sync_add(
+    state: State<Desktop>,
+    local_path: String,
+    remote_prefix: String,
+    mode: String,
+) -> Result<tessera_model::SyncRoot, String> {
+    state.sync.add_root(local_path, remote_prefix, mode)
+}
+
+#[tauri::command]
+fn sync_remove(state: State<Desktop>, id: String) -> Result<(), String> {
+    state.sync.remove_root(&id)
+}
+
+#[tauri::command]
+fn sync_pause(state: State<Desktop>, id: String, paused: bool) -> Result<(), String> {
+    state.sync.set_paused(&id, paused)
+}
+
+#[tauri::command]
+async fn sync_now(state: State<'_, Desktop>, id: Option<String>) -> Result<(), String> {
+    state.sync.sync_now(id.as_deref()).await
+}
+
+#[tauri::command]
+fn sync_dismiss_conflict(
+    state: State<Desktop>,
+    root_id: String,
+    original: String,
+) -> Result<(), String> {
+    state.sync.dismiss_conflict(&root_id, &original)
+}
+
+#[tauri::command]
+fn sync_open_folder(app: AppHandle, state: State<Desktop>, id: String) -> Result<(), String> {
+    let roots = state.sync.list_roots()?;
+    let path = roots
+        .into_iter()
+        .find(|root| root.id == id)
+        .map(|root| root.local_path)
+        .ok_or_else(|| "That folder is no longer being kept in sync.".to_string())?;
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|_| "Couldn't open that folder.".to_string())
 }
 
 #[tauri::command]
@@ -1765,13 +1864,51 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let desktop =
                 Desktop::open().map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            let settings = desktop.read_settings();
+            apply_autostart(app.handle(), settings.start_at_login);
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let _ = tauri::tray::TrayIconBuilder::new()
+                    .icon(icon)
+                    .tooltip("Tessera")
+                    .on_tray_icon_event(|tray, event| {
+                        if let tauri::tray::TrayIconEvent::Click {
+                            button: tauri::tray::MouseButton::Left,
+                            button_state: tauri::tray::MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(window) = tray.app_handle().get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    })
+                    .build(app);
+            }
             app.manage(desktop);
             // Linux keeps the native title bar. A custom drag region does not
             // move, resize, or close the window reliably under GNOME on Wayland.
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let keep = window
+                    .app_handle()
+                    .try_state::<Desktop>()
+                    .map(|state| state.read_settings().keep_running)
+                    .unwrap_or(false);
+                if keep {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             session_state,
@@ -1810,6 +1947,15 @@ pub fn run() {
             ensure_thumbs,
             settings_get,
             settings_set,
+            pick_sync_folder,
+            sync_status,
+            sync_conflicts,
+            sync_add,
+            sync_remove,
+            sync_pause,
+            sync_now,
+            sync_dismiss_conflict,
+            sync_open_folder,
             save_diagnostics,
             open_topup,
             open_dashboard,

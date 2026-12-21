@@ -1,0 +1,14 @@
+{
+  "name": "remote delete moves the local file to trash",
+  "local": {
+    "gone.txt": { "content": "still here" }
+  },
+  "synced": {
+    "gone.txt": { "content": "still here" }
+  },
+  "deleted_remote": ["gone.txt"],
+  "expect": {
+    "ops_contain": ["delete-local gone.txt"],
+    "local_absent": ["gone.txt"]
+  }
+}

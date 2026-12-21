@@ -1,0 +1,16 @@
+{
+  "name": "low balance pauses uploads while downloads continue",
+  "balance_blocked": true,
+  "local": {
+    "upload-me.txt": { "content": "needs funds" }
+  },
+  "remote": {
+    "download-me.txt": { "content": "already stored" }
+  },
+  "expect": {
+    "uploads_paused": true,
+    "local": { "download-me.txt": "already stored", "upload-me.txt": "needs funds" },
+    "remote_absent": ["upload-me.txt"],
+    "remote": { "download-me.txt": "already stored" }
+  }
+}

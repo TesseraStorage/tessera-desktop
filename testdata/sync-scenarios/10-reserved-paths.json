@@ -1,0 +1,18 @@
+{
+  "name": "reserved .tessera-* paths are never synced",
+  "local": {
+    "user.txt": { "content": "user file" },
+    ".tessera-thumbs/cache.bin": { "content": "thumb" },
+    ".tessera-tmp-partial": { "content": "partial" }
+  },
+  "remote": {
+    ".tessera-versions/user.txt/20261221-deadbeef": { "content": "old version" },
+    ".tessera-trash/abcd1234/tessera/scenario/old.txt": { "content": "trashed" }
+  },
+  "expect": {
+    "ops_contain": ["upload user.txt"],
+    "ops_absent": [".tessera-thumbs", ".tessera-versions", ".tessera-trash", ".tessera-tmp-partial"],
+    "remote": { "user.txt": "user file" },
+    "local_absent": [".tessera-versions/user.txt/20261221-deadbeef"]
+  }
+}
