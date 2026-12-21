@@ -16,6 +16,7 @@ let syncScene: SyncScene = "list";
 let syncFolders: SyncRootStatus[] = [
   { id: "docs", local_path: "Documents", remote_name: "Documents", mode: "two-way", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
   { id: "photos", local_path: "Photos", remote_name: "Photos", mode: "backup", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
+  { id: "archive", local_path: "/Users/you/Documents/Projects/2026/Client archives/Very long folder name that should wrap cleanly on the Sync card", remote_name: "Archives", mode: "two-way", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
 ];
 const syncConflicts: SyncConflict[] = [];
 type DriveScene = "off" | "connected" | "read-only" | "macos";
@@ -253,7 +254,7 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
           can_download: true,
           top_up_required: true,
           summary: "Technical validation: upload used; your one download is still available. Balance stays $0.00. Top up to upload again.",
-          uploads_line: "Uploads: blocked until you top up.",
+          uploads_line: "Uploads are paused until you top up.",
         },
         stored_bytes: 125_829_120,
         raw_bytes: 84_000_000,

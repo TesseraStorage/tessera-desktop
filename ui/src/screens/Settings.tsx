@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "../api";
 import { Choice } from "../components/Choice";
 import { shown } from "../plain";
@@ -6,6 +6,10 @@ import type { Settings } from "../types";
 
 export function SettingsScreen({ settings, onChange }: { settings: Settings; onChange: (next: Settings) => void }) {
   const [note, setNote] = useState<string | null>(null);
+  const [mod, setMod] = useState("Ctrl");
+  useEffect(() => {
+    void invoke<string>("host_os").then((os) => setMod(os === "macos" ? "⌘" : "Ctrl")).catch(() => undefined);
+  }, []);
   return (
     <div className="content account form-stack">
       <h1>Settings</h1>
@@ -27,15 +31,15 @@ export function SettingsScreen({ settings, onChange }: { settings: Settings; onC
         label="Thumbnails"
         value={settings.thumbnails}
         options={[
-          { value: "remote", label: "Save on Tessera and sync to other devices" },
-          { value: "local", label: "Keep only on this device" },
+          { value: "remote", label: "Save on Tessera and sync to other computers" },
+          { value: "local", label: "Keep only on this computer" },
         ]}
         onChange={(thumbnails) => onChange({ ...settings, thumbnails: thumbnails as Settings["thumbnails"] })}
       />
       <p className="lede">
         {settings.thumbnails === "local"
-          ? "Thumbnails stay in this app’s cache on this device and are not uploaded."
-          : "Thumbnails are saved with your files and show up on your other devices."}
+          ? "Thumbnails are stored only on this computer and are not uploaded."
+          : "Thumbnails are saved with your files and show up on your other computers."}
       </p>
       <label htmlFor="parallel">Transfers at once</label>
       <input
@@ -68,14 +72,14 @@ export function SettingsScreen({ settings, onChange }: { settings: Settings; onC
       <p className="lede">Tessera starts with this computer so synced folders stay up to date.</p>
       <h2>Shortcuts</h2>
       <p className="shortcuts">
-        <span><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd> search</span>
-        <span><kbd>Ctrl</kbd> <kbd>1</kbd> list</span>
-        <span><kbd>Ctrl</kbd> <kbd>2</kbd> grid</span>
-        <span><kbd>Delete</kbd> move to trash</span>
+        <span><kbd>/</kbd> or <kbd>{mod}</kbd> <kbd>K</kbd> search</span>
+        <span><kbd>{mod}</kbd> <kbd>1</kbd> list</span>
+        <span><kbd>{mod}</kbd> <kbd>2</kbd> grid</span>
+        <span><kbd>Delete</kbd> move to Trash</span>
         <span><kbd>I</kbd> details</span>
         <span><kbd>Esc</kbd> close what is open</span>
-        <span><kbd>Ctrl</kbd> <kbd>,</kbd> settings</span>
-        <span><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> new folder</span>
+        <span><kbd>{mod}</kbd> <kbd>,</kbd> settings</span>
+        <span><kbd>{mod}</kbd> <kbd>Shift</kbd> <kbd>N</kbd> new folder</span>
       </p>
       <h2>Save a problem report</h2>
       <p className="lede help">

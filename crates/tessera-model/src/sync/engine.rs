@@ -113,6 +113,7 @@ pub struct SyncEngine<'a> {
     pub balance_blocked: bool,
     local: HashMap<String, LocalFile>,
     local_by_key: HashMap<String, String>,
+    skipped_local: HashSet<String>,
     uploads_paused: bool,
     pause_reason: String,
 }
@@ -130,6 +131,7 @@ impl<'a> SyncEngine<'a> {
             balance_blocked: false,
             local: HashMap::new(),
             local_by_key: HashMap::new(),
+            skipped_local: HashSet::new(),
             uploads_paused: false,
             pause_reason: String::new(),
         }
@@ -165,7 +167,7 @@ impl<'a> SyncEngine<'a> {
                 if let Some(updated) = info.updated {
                     if newest.map(|n| updated > n).unwrap_or(true) {
                         newest = Some(updated);
-                        newest_key = info.object_id.clone();
+                        newest_key = composite_cursor(updated, &info.object_id);
                     }
                 }
             }
@@ -180,10 +182,35 @@ impl<'a> SyncEngine<'a> {
             .await?;
         let mut last_key = self.state.cursor.key.clone();
         let mut last_at = self.state.cursor.after;
+        let full_scan = events.iter().any(|ev| ev.key.starts_with("replace:"));
+        if full_scan {
+            let live: HashSet<String> = events
+                .iter()
+                .filter(|ev| !ev.deleted)
+                .filter_map(|ev| ev.info.as_ref())
+                .filter_map(|info| {
+                    let (rel, ours) = self.local_path_for_remote(&info.path);
+                    ours.then_some(rel)
+                })
+                .collect();
+            let known: Vec<String> = self.state.remote.keys().cloned().collect();
+            for path in known {
+                if !live.contains(&path) {
+                    self.tombstone_remote_path(&path, Some(self.now));
+                }
+            }
+        }
         for ev in events {
-            last_key = ev.key.clone();
-            last_at = ev.updated_at.or(last_at);
-            let ev_path = self.path_for_object_id(&ev.key);
+            if ev.key.starts_with("replace:") {
+                continue;
+            }
+            if let Some(updated) = ev.updated_at {
+                last_at = Some(updated);
+                last_key = composite_cursor(updated, object_id_from_key(&ev.key));
+            } else if !ev.key.is_empty() {
+                last_key = ev.key.clone();
+            }
+            let ev_path = self.path_for_object_id(object_id_from_key(&ev.key));
             if ev.deleted {
                 if !ev_path.is_empty() {
                     self.state.remote.insert(
@@ -217,15 +244,36 @@ impl<'a> SyncEngine<'a> {
     pub fn scan_local(&mut self) -> std::io::Result<()> {
         self.local.clear();
         self.local_by_key.clear();
+        self.skipped_local.clear();
         let root = self.cfg.local_path.clone();
         self.walk(&root, &root)?;
         Ok(())
     }
 
+    fn skip_local(&mut self, rel: &str) {
+        if !rel.is_empty() {
+            self.skipped_local.insert(rel.to_string());
+        }
+    }
+
+    fn is_skipped_local(&self, rel: &str) -> bool {
+        if self.skipped_local.contains(rel) {
+            return true;
+        }
+        self.skipped_local.iter().any(|prefix| {
+            rel == prefix || rel.starts_with(&format!("{prefix}/"))
+        })
+    }
+
     fn walk(&mut self, root: &Path, dir: &Path) -> std::io::Result<()> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(rel) = dir.strip_prefix(root) {
+                    self.skip_local(&slash_rel(&rel.to_string_lossy()));
+                }
+                return Ok(());
+            }
             Err(err) => return Err(err),
         };
         for entry in entries {
@@ -260,7 +308,10 @@ impl<'a> SyncEngine<'a> {
             }
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
-                Err(_) => continue,
+                Err(_) => {
+                    self.skip_local(&rel);
+                    continue;
+                }
             };
             let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
             let mtime = system_to_utc(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
@@ -274,16 +325,23 @@ impl<'a> SyncEngine<'a> {
             if hash.is_empty() {
                 hash = match hash_for_upload(&path) {
                     Ok(h) => h.sha256,
-                    Err(_) => continue,
+                    Err(_) => {
+                        self.skip_local(&rel);
+                        continue;
+                    }
                 };
             }
             let after = match fs::metadata(&path) {
                 Ok(meta) => meta,
-                Err(_) => continue,
+                Err(_) => {
+                    self.skip_local(&rel);
+                    continue;
+                }
             };
             let after_size = i64::try_from(after.len()).unwrap_or(i64::MAX);
             let after_mtime = system_to_utc(after.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             if after_size != size || !same_mtime(Some(mtime), Some(after_mtime)) {
+                self.skip_local(&rel);
                 continue;
             }
             let key = path_key(&rel);
@@ -355,6 +413,16 @@ impl<'a> SyncEngine<'a> {
                 continue;
             }
             if self.local_file_for(&p).is_some() {
+                continue;
+            }
+            if self.is_skipped_local(&p) {
+                continue;
+            }
+            let abs = self
+                .cfg
+                .local_path
+                .join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if abs.exists() {
                 continue;
             }
             if !self.state.remote.contains_key(&p)
@@ -880,10 +948,15 @@ impl<'a> SyncEngine<'a> {
             return Err(SyncStoreError::Message(format!("no remote object for {p}")));
         }
         let dest = self.cfg.local_path.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(lf) = self.local_file_for(p) {
-            if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
-                let _ = move_local_to_trash(&dest, &self.cfg.local_path);
-            }
+        let tmp = dest.with_file_name(format!(
+            ".tessera-download-{}-{}",
+            std::process::id(),
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+        ));
+        if let Some(parent) = tmp.parent() {
+            let _ = fs::create_dir_all(parent);
         }
         let info = PathInfo {
             object_id: re.object_id.clone(),
@@ -894,7 +967,20 @@ impl<'a> SyncEngine<'a> {
             machine: re.machine.clone(),
             updated: re.updated,
         };
-        let n = self.store.download(&info, &dest).await?;
+        let n = self.store.download(&info, &tmp).await?;
+        if dest.exists() {
+            if let Some(lf) = self.local_file_for(p) {
+                if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
+                    let _ = move_local_to_trash(&dest, &self.cfg.local_path);
+                }
+            } else if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+        }
+        fs::rename(&tmp, &dest).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        if let Some(mtime) = info.mtime {
+            set_file_mtime(&dest, mtime);
+        }
         let remote_path = self.remote_path(p);
         let ent = self.state.entry(p);
         ent.base_sha256 = info.sha256;
@@ -1154,8 +1240,7 @@ impl<'a> SyncEngine<'a> {
                 ent.object_id = re.object_id.clone();
                 if let Some(mtime) = re.mtime {
                     ent.mtime = Some(mtime);
-                    let sys = SystemTime::from(mtime);
-                    let _ = fs::File::open(&dst_abs).and_then(|f| f.set_modified(sys));
+                    set_file_mtime(&dst_abs, mtime);
                 }
             }
             ent.remote_path = remote_path;
@@ -1479,6 +1564,31 @@ fn is_upload_op(kind: OpKind) -> bool {
     )
 }
 
+fn composite_cursor(updated: DateTime<Utc>, object_id: &str) -> String {
+    if object_id.contains(' ') {
+        return object_id.to_string();
+    }
+    format!(
+        "{} {}",
+        updated.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        object_id
+    )
+}
+
+fn object_id_from_key(key: &str) -> &str {
+    key.rsplit_once(' ')
+        .map(|(_, id)| id)
+        .unwrap_or(key)
+}
+
+fn set_file_mtime(path: &Path, mtime: DateTime<Utc>) {
+    let sys = SystemTime::from(mtime);
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(sys));
+}
+
 fn same_mtime(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.timestamp() == b.timestamp(),
@@ -1526,4 +1636,89 @@ pub fn describe_ops(ops: &[Op]) -> String {
         .map(|op| format!("{} {}", op.kind.as_str(), op.path))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use crate::sync::state::SyncState;
+    use crate::sync::store::MemSyncStore;
+
+    fn cfg_at(dir: &Path) -> SyncConfig {
+        SyncConfig {
+            id: "root".into(),
+            local_path: dir.to_path_buf(),
+            remote_prefix: "Docs".into(),
+            conflict_policy: POLICY_KEEP_BOTH.into(),
+            mode: MODE_TWO_WAY.into(),
+            delete_remote: false,
+        }
+    }
+
+    #[test]
+    fn skipped_mid_write_is_not_marked_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let store = MemSyncStore::new();
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.state.entry("notes.txt").base_sha256 = "abc".into();
+        engine.state.remote.insert(
+            "notes.txt".into(),
+            crate::sync::state::RemoteEntry {
+                object_id: "1".into(),
+                sha256: "abc".into(),
+                size: 5,
+                ..Default::default()
+            },
+        );
+        engine.skipped_local.insert("notes.txt".into());
+        assert_eq!(engine.mark_missing_local(), 0);
+        assert!(!engine.state.entries.get("notes.txt").unwrap().deleted_local);
+        std::fs::write(&file, b"hello-changed").unwrap();
+        engine.local.clear();
+        assert_eq!(engine.mark_missing_local(), 0);
+    }
+
+    #[test]
+    fn composite_cursor_round_trip() {
+        let stamp = Utc::now();
+        let token = composite_cursor(stamp, "abcd");
+        assert!(token.contains(' '));
+        assert_eq!(object_id_from_key(&token), "abcd");
+        let parsed = chrono::DateTime::parse_from_rfc3339(token.split(' ').next().unwrap());
+        assert!(parsed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn remote_deletion_propagates_on_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemSyncStore::new();
+        let kept = store.put("Docs/keep.txt", "keep", "testhost", Utc::now());
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.state.cursor.after = Some(Utc::now());
+        engine.state.cursor.key = composite_cursor(Utc::now(), "cursor");
+        engine.state.remote.insert(
+            "gone.txt".into(),
+            crate::sync::state::RemoteEntry {
+                object_id: "gone".into(),
+                sha256: "zz".into(),
+                size: 1,
+                ..Default::default()
+            },
+        );
+        engine.state.remote.insert(
+            "keep.txt".into(),
+            crate::sync::state::RemoteEntry {
+                object_id: kept.object_id.clone(),
+                sha256: kept.sha256.clone(),
+                size: kept.size,
+                ..Default::default()
+            },
+        );
+        store.push_replace(&[kept]);
+        engine.refresh_remote().await.unwrap();
+        assert!(engine.state.remote.get("gone.txt").map(|r| r.deleted).unwrap_or(false));
+        assert!(!engine.state.remote.get("keep.txt").map(|r| r.deleted).unwrap_or(true));
+    }
 }

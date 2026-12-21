@@ -20,9 +20,9 @@ const rows = [
 
 describe("bulk file actions", () => {
   it("asks before emptying trash and reports progress in plain language", () => {
-    expect(emptyTrashConfirm(4)).toBe("Permanently delete 4 items in the trash? This can't be undone.");
-    expect(emptyTrashConfirm(1)).toBe("Permanently delete 1 item in the trash? This can't be undone.");
-    expect(emptyingTrash(2, 4)).toBe("Emptying trash… 2 of 4");
+    expect(emptyTrashConfirm(4)).toBe("Permanently delete 4 items in Trash? This can't be undone.");
+    expect(emptyTrashConfirm(1)).toBe("Permanently delete 1 item in Trash? This can't be undone.");
+    expect(emptyingTrash(2, 4)).toBe("Emptying Trash… 2 of 4");
     expect(emptyTrashResult(0, 4)).toBe("Trash emptied.");
     expect(emptyTrashResult(1, 4)).toBe("1 item could not be deleted. It is still in Trash.");
     expect(emptyTrashResult(4, 4)).toBe("Couldn't delete those items. They are still in Trash.");

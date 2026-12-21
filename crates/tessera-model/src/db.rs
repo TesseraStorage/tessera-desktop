@@ -14,9 +14,9 @@ use crate::catalog::{assign_versions, ObjectKind, ObjectRecord};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
-    #[error("database: {0}")]
+    #[error("Tessera couldn't read its saved file list. Try again.")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("io: {0}")]
+    #[error("Tessera couldn't read its saved file list. Try again.")]
     Io(#[from] std::io::Error),
 }
 

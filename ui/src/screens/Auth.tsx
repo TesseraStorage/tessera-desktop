@@ -145,7 +145,7 @@ export function AuthScreen({
           </form>
         )}
         {mode === "login" && (
-          <p className="legal">New here? Create an account to get a recovery phrase on this machine.</p>
+          <p className="legal">New here? Create an account to get a recovery phrase on this computer.</p>
         )}
       </section>
     </main>

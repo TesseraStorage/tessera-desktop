@@ -134,7 +134,7 @@ export function Queue({
         );
       })}
       {mapped && (
-        <Overlay label="Where it's going">
+        <Overlay label="Where it's going" onClose={() => setMapId(null)}>
           <div className="prompt map-card">
             <div className="viewer-title">
               <h2>Where it's going</h2>
@@ -144,8 +144,8 @@ export function Queue({
             <p className="lede">
               {places.length === 0
                 ? "Waiting for the first piece to land."
-                : `Stored on ${places.length} ${places.length === 1 ? "host" : "hosts"}. A larger blue dot has more of the file.`}
-              {home ? " Lines start at this computer and end at those hosts." : ""}
+                : `Stored in ${places.length} ${places.length === 1 ? "place" : "places"}. A larger blue dot means more of the file is stored there.`}
+              {home ? " Lines start at this computer and end at those places." : ""}
             </p>
             {places.length > 0 && <WorldMap places={places} home={home} />}
           </div>

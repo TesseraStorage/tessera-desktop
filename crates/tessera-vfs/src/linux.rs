@@ -73,6 +73,29 @@ impl FuseDrive {
         self.inodes.lock().get(&ino).map(|i| i.path.clone())
     }
 
+    fn relocate_inode(&self, old: &str, new: &str) {
+        let mut paths = self.paths.lock();
+        let mut inodes = self.inodes.lock();
+        let moved: Vec<(String, u64)> = paths
+            .iter()
+            .filter(|(path, _)| *path == old || path.starts_with(&format!("{old}/")))
+            .map(|(path, ino)| (path.clone(), *ino))
+            .collect();
+        for (path, ino) in moved {
+            paths.remove(&path);
+            let renamed = format!("{new}{}", path.strip_prefix(old).unwrap_or(""));
+            paths.insert(renamed.clone(), ino);
+            if let Some(node) = inodes.get_mut(&ino) {
+                node.path = renamed;
+            }
+        }
+        if !paths.contains_key(new) {
+            drop(paths);
+            drop(inodes);
+            let _ = self.ino_for(new);
+        }
+    }
+
     fn attr_for(&self, path: &str) -> Result<FileAttr, i32> {
         let info = self.vfs.stat(path).map_err(errno)?;
         Ok(file_attr(self.ino_for(path), &info))
@@ -273,12 +296,7 @@ impl Filesystem for FuseDrive {
         let new = child_path(&new_parent, &newname.to_string_lossy());
         match self.vfs.rename(&old, &new) {
             Ok(()) => {
-                let ino = self.ino_for(&old);
-                self.paths.lock().remove(&old);
-                self.paths.lock().insert(new.clone(), ino);
-                if let Some(node) = self.inodes.lock().get_mut(&ino) {
-                    node.path = new;
-                }
+                self.relocate_inode(&old, &new);
                 reply.ok();
             }
             Err(err) => reply.error(errno(err)),

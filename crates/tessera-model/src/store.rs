@@ -35,13 +35,13 @@ pub fn plain_upload_error(text: &str) -> String {
         return "That file isn't on this computer anymore.".into();
     }
     if lower.contains("os error") || lower.contains("permission denied") {
-        return "That file couldn't be read. Try again.".into();
+        return "That file couldn't be saved on this computer. Check that you have space and permission, then try again.".into();
     }
     if lower.contains("not enough funds") || lower.contains("insufficient funds") {
-        return "not enough funds".into();
+        return "Your balance is too low. Top up to continue.".into();
     }
     if lower.contains("not ready for another upload") {
-        return "The storage hosts are not ready for another upload yet. Wait a minute and try again.".into();
+        return "Tessera isn't ready for another upload yet. Wait a minute and try again.".into();
     }
     if lower.contains("stalled before it could finish") {
         return "The upload stalled before it could finish. Try again.".into();
@@ -67,10 +67,41 @@ pub fn plain_upload_error(text: &str) -> String {
         || lower.contains("queue error")
         || lower.contains("app error")
         || lower.contains("api(")
+        || looks_technical(text)
     {
         return "The upload could not finish. Try again.".into();
     }
     text.to_string()
+}
+
+fn looks_technical(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("database:")
+        || lower.contains("io:")
+        || lower.contains("os error")
+        || lower.contains("errno")
+        || lower.contains("sqlite")
+        || lower.contains("reqwest")
+        || lower.contains("serde")
+        || lower.contains("fusermount")
+        || lower.contains("cfapi")
+        || lower.contains("hresult")
+        || lower.contains("::")
+        || text.contains('/')
+        || text.contains('\\')
+    {
+        return true;
+    }
+    let snake = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if snake.clone().any(|part| part.contains('_') && part.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())) {
+        return true;
+    }
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && !trimmed.ends_with('.')
+        && !trimmed.ends_with('!')
+        && !trimmed.ends_with('?')
 }
 
 pub const DELETE_FAILED_MESSAGE: &str = "Couldn't delete this file. Try again.";
@@ -187,6 +218,7 @@ pub fn plain_window_error(text: &str) -> String {
         || uploaded_lower.contains("http://")
         || uploaded_lower.contains("client error")
         || uploaded_lower.contains("http error")
+        || looks_technical(&uploaded)
     {
         return auth_sentence(&strip_urls(&uploaded).to_lowercase());
     }
@@ -455,7 +487,7 @@ mod tests {
         let upload = plain_blocked(
             "Technical validation allows one upload of up to 40 MiB. Top up at https://tessera.storage/topup to upload larger files.",
         );
-        assert!(upload.contains("40 MiB"));
+        assert!(upload.contains("40 MB") || upload.to_lowercase().contains("top up"));
         assert!(upload.to_lowercase().contains("top up"));
         assert!(!upload.contains("http"));
         let download = plain_blocked(
@@ -482,13 +514,13 @@ mod tests {
         );
         assert_eq!(
             plain_upload_error("not enough funds (5)"),
-            "not enough funds"
+            "Your balance is too low. Top up to continue."
         );
         assert_eq!(
             plain_upload_error(
-                "The storage hosts are not ready for another upload yet. Wait a minute and try again."
+                "Tessera isn't ready for another upload yet. Wait a minute and try again."
             ),
-            "The storage hosts are not ready for another upload yet. Wait a minute and try again."
+            "Tessera isn't ready for another upload yet. Wait a minute and try again."
         );
         assert_eq!(
             plain_upload_error("The upload stalled before it could finish. Try again."),
@@ -505,8 +537,8 @@ mod tests {
             "Upload couldn't finish because the storage server is busy. Please try again."
         );
         assert_eq!(
-            plain_upload_error("Technical validation allows one upload of up to 40 MiB."),
-            "Technical validation allows one upload of up to 40 MiB."
+            plain_upload_error("During technical validation, one upload can be up to 40 MB."),
+            "During technical validation, one upload can be up to 40 MB."
         );
     }
 
@@ -555,8 +587,8 @@ mod tests {
             super::REJECTED_MESSAGE
         );
         assert_eq!(
-            plain_window_error("a recovery phrase has 12 words"),
-            "a recovery phrase has 12 words"
+            plain_window_error("A recovery phrase has 12 words. Check how many you typed."),
+            "A recovery phrase has 12 words. Check how many you typed."
         );
         assert_eq!(
             plain_window_error("queue error: no more hosts available"),

@@ -40,7 +40,7 @@ describe("showGoodStandingNote", () => {
     expect(timeLeftValue("$0.00", 18.2)).toBe("None");
     expect(timeLeftValue("$99.16", 18.2)).toBe("18 days");
     expect(plainGateBanner("Technical validation: upload used; your one download is still available.", false, true)).toBe(
-      "Your free upload is used. You can still download once. Top up to upload more.",
+      "Your technical validation upload is used. You can still download once. Top up to upload more.",
     );
   });
 });

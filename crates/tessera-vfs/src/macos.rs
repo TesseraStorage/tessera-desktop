@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,11 +100,31 @@ fn serve(listener: UnixListener, vfs: Arc<Vfs>, stop: Arc<AtomicBool>) {
     }
 }
 
-fn handle_client(stream: UnixStream, vfs: Arc<Vfs>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let reply = match serde_json::from_str::<Request>(&line) {
+fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+    let len = (payload.len() as u32).to_be_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn handle_client(mut stream: UnixStream, vfs: Arc<Vfs>) -> std::io::Result<()> {
+    let body = read_frame(&mut stream)?;
+    let reply = match serde_json::from_slice::<Request>(&body) {
         Ok(req) => dispatch(&vfs, req),
         Err(_) => Reply {
             ok: false,
@@ -113,8 +133,8 @@ fn handle_client(stream: UnixStream, vfs: Arc<Vfs>) -> std::io::Result<()> {
             data_b64: None,
         },
     };
-    let mut stream = stream;
-    writeln!(stream, "{}", serde_json::to_string(&reply).unwrap_or_default())?;
+    let payload = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    write_frame(&mut stream, &payload)?;
     Ok(())
 }
 
@@ -246,16 +266,30 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Registration talks to File Provider. Unsigned CI builds cannot add a
-/// domain; the caller shows a plain-language note instead of the OS error.
+/// Register the File Provider domain with the system. Unsigned CI builds
+/// cannot add a domain; the caller shows a plain-language note instead.
 pub fn register_domain() -> Result<(), String> {
+    let helper = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tessera-register-domain")));
+    if let Some(helper) = helper {
+        if helper.exists() {
+            let status = std::process::Command::new(&helper).status();
+            return match status {
+                Ok(out) if out.success() => Ok(()),
+                _ => Err("needs-approval".into()),
+            };
+        }
+    }
     let status = std::process::Command::new("pluginkit")
         .args(["-m", "-i", "storage.tessera.desktop.fileprovider"])
         .output();
     match status {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(_) => Err("needs-approval".into()),
-        Err(_) => Err("needs-approval".into()),
+        Ok(out) if out.status.success() => {
+            // Presence of the plugin is not the same as adding the domain.
+            Err("needs-approval".into())
+        }
+        _ => Err("needs-approval".into()),
     }
 }
 

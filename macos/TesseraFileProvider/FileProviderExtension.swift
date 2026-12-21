@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Native Finder integration. The extension asks the running Tessera app
 /// for directory listings and file bytes. Unsigned development builds still
-/// compile; the desktop window explains when Finder approval is needed.
+/// compile; the desktop window explains when approval is needed.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
 
@@ -17,18 +17,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func invalidate() {}
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
-        let item = TesseraItem(identifier: identifier)
-        completionHandler(item, nil)
+        DriveClient.shared.stat(path: path(for: identifier)) { entry, error in
+            if let error {
+                completionHandler(nil, error)
+                return
+            }
+            completionHandler(TesseraItem(entry: entry, identifier: identifier), nil)
+        }
         return Progress()
     }
 
     func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?, request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
-        let path = itemIdentifier.rawValue == NSFileProviderItemIdentifier.rootContainer.rawValue ? "" : itemIdentifier.rawValue
-        DriveClient.shared.read(path: path) { data in
+        let itemPath = path(for: itemIdentifier)
+        DriveClient.shared.read(path: itemPath) { data, error in
+            if let error {
+                completionHandler(nil, nil, error)
+                return
+            }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             do {
                 try data.write(to: url)
-                completionHandler(url, TesseraItem(identifier: itemIdentifier), nil)
+                completionHandler(url, TesseraItem(entry: DriveEntry(path: itemPath, name: (itemPath as NSString).lastPathComponent, dir: false, size: Int64(data.count)), identifier: itemIdentifier), nil)
             } catch {
                 completionHandler(nil, nil, error)
             }
@@ -37,54 +46,116 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        let parent = path(for: itemTemplate.parentItemIdentifier)
         let name = itemTemplate.filename
+        let itemPath = parent.isEmpty ? name : "\(parent)/\(name)"
         if itemTemplate.contentType == .folder {
-            DriveClient.shared.mkdir(path: name) {
-                completionHandler(TesseraItem(identifier: NSFileProviderItemIdentifier(name)), [], false, nil)
+            DriveClient.shared.mkdir(path: itemPath) { error in
+                if let error {
+                    completionHandler(nil, [], false, error)
+                    return
+                }
+                completionHandler(TesseraItem(entry: DriveEntry(path: itemPath, name: name, dir: true, size: 0), identifier: NSFileProviderItemIdentifier(itemPath)), [], false, nil)
             }
         } else {
             let data = (try? Data(contentsOf: url ?? URL(fileURLWithPath: "/dev/null"))) ?? Data()
-            DriveClient.shared.write(path: name, data: data) {
-                completionHandler(TesseraItem(identifier: NSFileProviderItemIdentifier(name)), [], false, nil)
+            DriveClient.shared.write(path: itemPath, data: data) { error in
+                if let error {
+                    completionHandler(nil, [], false, error)
+                    return
+                }
+                completionHandler(TesseraItem(entry: DriveEntry(path: itemPath, name: name, dir: false, size: Int64(data.count)), identifier: NSFileProviderItemIdentifier(itemPath)), [], false, nil)
             }
         }
         return Progress()
     }
 
     func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents newContents: URL?, options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        if let newContents, let data = try? Data(contentsOf: newContents) {
-            DriveClient.shared.write(path: item.itemIdentifier.rawValue, data: data) {
-                completionHandler(item, [], false, nil)
+        let current = path(for: item.itemIdentifier)
+        var dest = current
+        if changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier) {
+            let parent = path(for: item.parentItemIdentifier)
+            dest = parent.isEmpty ? item.filename : "\(parent)/\(item.filename)"
+        }
+        let finish: (Error?) -> Void = { error in
+            if let error {
+                completionHandler(nil, [], false, error)
+                return
             }
+            completionHandler(TesseraItem(entry: DriveEntry(path: dest, name: item.filename, dir: item.contentType == .folder, size: 0), identifier: NSFileProviderItemIdentifier(dest)), [], false, nil)
+        }
+        if dest != current {
+            DriveClient.shared.rename(path: current, dest: dest) { error in
+                if let error {
+                    finish(error)
+                    return
+                }
+                if let newContents, let data = try? Data(contentsOf: newContents) {
+                    DriveClient.shared.write(path: dest, data: data, done: finish)
+                } else {
+                    finish(nil)
+                }
+            }
+        } else if let newContents, let data = try? Data(contentsOf: newContents) {
+            DriveClient.shared.write(path: current, data: data, done: finish)
         } else {
-            completionHandler(item, [], false, nil)
+            finish(nil)
         }
         return Progress()
     }
 
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion, options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (Error?) -> Void) -> Progress {
-        DriveClient.shared.remove(path: identifier.rawValue) {
-            completionHandler(nil)
-        }
+        DriveClient.shared.remove(path: path(for: identifier), done: completionHandler)
         return Progress()
     }
 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
-        TesseraEnumerator(path: containerItemIdentifier == .rootContainer ? "" : containerItemIdentifier.rawValue)
+        TesseraEnumerator(path: path(for: containerItemIdentifier))
     }
+
+    private func path(for identifier: NSFileProviderItemIdentifier) -> String {
+        identifier == .rootContainer ? "" : identifier.rawValue
+    }
+}
+
+struct DriveEntry {
+    var path: String
+    var name: String
+    var dir: Bool
+    var size: Int64
 }
 
 final class TesseraItem: NSObject, NSFileProviderItem {
     let itemIdentifier: NSFileProviderItemIdentifier
+    private let entry: DriveEntry
+
+    init(entry: DriveEntry, identifier: NSFileProviderItemIdentifier) {
+        self.entry = entry
+        self.itemIdentifier = identifier == .rootContainer ? .rootContainer : NSFileProviderItemIdentifier(entry.path.isEmpty ? identifier.rawValue : entry.path)
+    }
+
     init(identifier: NSFileProviderItemIdentifier) {
+        let raw = identifier == .rootContainer ? "" : identifier.rawValue
+        self.entry = DriveEntry(path: raw, name: identifier == .rootContainer ? "Tessera" : (raw as NSString).lastPathComponent, dir: false, size: 0)
         self.itemIdentifier = identifier
     }
-    var parentItemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
+
+    var parentItemIdentifier: NSFileProviderItemIdentifier {
+        if itemIdentifier == .rootContainer || entry.path.isEmpty {
+            return .rootContainer
+        }
+        let parent = (entry.path as NSString).deletingLastPathComponent
+        if parent.isEmpty || parent == "." || parent == "/" {
+            return .rootContainer
+        }
+        return NSFileProviderItemIdentifier(parent)
+    }
+
     var capabilities: NSFileProviderItemCapabilities { [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsTrashing, .allowsDeleting] }
     var filename: String {
-        itemIdentifier == .rootContainer ? "Tessera" : (itemIdentifier.rawValue as NSString).lastPathComponent
+        itemIdentifier == .rootContainer ? "Tessera" : entry.name
     }
-    var contentType: UTType { .data }
+    var contentType: UTType { entry.dir || itemIdentifier == .rootContainer ? .folder : .data }
 }
 
 final class TesseraEnumerator: NSObject, NSFileProviderEnumerator {
@@ -92,8 +163,12 @@ final class TesseraEnumerator: NSObject, NSFileProviderEnumerator {
     init(path: String) { self.path = path }
     func invalidate() {}
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        DriveClient.shared.readdir(path: path) { names in
-            observer.didEnumerate(names.map { TesseraItem(identifier: NSFileProviderItemIdentifier($0)) })
+        DriveClient.shared.readdir(path: path) { entries, error in
+            if let error {
+                observer.finishEnumeratingWithError(error)
+                return
+            }
+            observer.didEnumerate(entries.map { TesseraItem(entry: $0, identifier: NSFileProviderItemIdentifier($0.path)) })
             observer.finishEnumerating(upTo: nil)
         }
     }
@@ -108,50 +183,103 @@ final class TesseraEnumerator: NSObject, NSFileProviderEnumerator {
 final class DriveClient {
     static let shared = DriveClient()
     private var socketPath: String {
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.storage.tessera.desktop") {
+            return group.appendingPathComponent("drive.sock").path
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent("Library/Application Support/Tessera/drive.sock").path
+        return home.appendingPathComponent("Library/Group Containers/group.storage.tessera.desktop/drive.sock").path
     }
 
-    func readdir(path: String, done: @escaping ([String]) -> Void) {
-        send(["op": "readdir", "path": path]) { reply in
-            let entries = (reply["entries"] as? [[String: Any]]) ?? []
-            done(entries.compactMap { $0["path"] as? String })
-        }
-    }
-
-    func read(path: String, done: @escaping (Data) -> Void) {
-        send(["op": "read", "path": path]) { reply in
-            if let b64 = reply["data_b64"] as? String, let data = Data(base64Encoded: b64) {
-                done(data)
-            } else {
-                done(Data())
-            }
-        }
-    }
-
-    func write(path: String, data: Data, done: @escaping () -> Void) {
-        send(["op": "write", "path": path, "data_b64": data.base64EncodedString()]) { _ in done() }
-    }
-
-    func mkdir(path: String, done: @escaping () -> Void) {
-        send(["op": "mkdir", "path": path]) { _ in done() }
-    }
-
-    func remove(path: String, done: @escaping () -> Void) {
-        send(["op": "remove", "path": path]) { _ in done() }
-    }
-
-    private func send(_ payload: [String: String], done: @escaping ([String: Any]) -> Void) {
-        DispatchQueue.global().async {
-            guard let body = try? JSONSerialization.data(withJSONObject: payload),
-                  var line = String(data: body, encoding: .utf8) else {
-                done([:])
+    func readdir(path: String, done: @escaping ([DriveEntry], Error?) -> Void) {
+        send(["op": "readdir", "path": path]) { reply, error in
+            if let error {
+                done([], error)
                 return
             }
-            line.append("\n")
+            let rows = (reply["entries"] as? [[String: Any]]) ?? []
+            let entries = rows.compactMap { row -> DriveEntry? in
+                guard let path = row["path"] as? String else { return nil }
+                return DriveEntry(
+                    path: path,
+                    name: (row["name"] as? String) ?? (path as NSString).lastPathComponent,
+                    dir: (row["dir"] as? Bool) ?? false,
+                    size: (row["size"] as? NSNumber)?.int64Value ?? 0
+                )
+            }
+            done(entries, nil)
+        }
+    }
+
+    func stat(path: String, done: @escaping (DriveEntry, Error?) -> Void) {
+        if path.isEmpty {
+            done(DriveEntry(path: "", name: "Tessera", dir: true, size: 0), nil)
+            return
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        let folder = (parent == "." || parent == "/") ? "" : parent
+        readdir(path: folder) { entries, error in
+            if let found = entries.first(where: { $0.path == path }) {
+                done(found, nil)
+            } else {
+                done(DriveEntry(path: path, name: (path as NSString).lastPathComponent, dir: false, size: 0), error)
+            }
+        }
+    }
+
+    func read(path: String, done: @escaping (Data, Error?) -> Void) {
+        send(["op": "read", "path": path]) { reply, error in
+            if let error {
+                done(Data(), error)
+                return
+            }
+            if let b64 = reply["data_b64"] as? String, let data = Data(base64Encoded: b64) {
+                done(data, nil)
+            } else {
+                done(Data(), NSError(domain: "Tessera", code: 2, userInfo: [NSLocalizedDescriptionKey: "The file couldn't be opened."]))
+            }
+        }
+    }
+
+    func write(path: String, data: Data, done: @escaping (Error?) -> Void) {
+        send(["op": "write", "path": path, "data_b64": data.base64EncodedString()]) { reply, error in
+            done(error ?? Self.replyError(reply))
+        }
+    }
+
+    func mkdir(path: String, done: @escaping (Error?) -> Void) {
+        send(["op": "mkdir", "path": path]) { reply, error in
+            done(error ?? Self.replyError(reply))
+        }
+    }
+
+    func remove(path: String, done: @escaping (Error?) -> Void) {
+        send(["op": "remove", "path": path]) { reply, error in
+            done(error ?? Self.replyError(reply))
+        }
+    }
+
+    func rename(path: String, dest: String, done: @escaping (Error?) -> Void) {
+        send(["op": "rename", "path": path, "dest": dest]) { reply, error in
+            done(error ?? Self.replyError(reply))
+        }
+    }
+
+    private static func replyError(_ reply: [String: Any]) -> Error? {
+        if (reply["ok"] as? Bool) == true {
+            return nil
+        }
+        return NSError(domain: "Tessera", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tessera Drive couldn't finish that change."])
+    }
+
+    private func send(_ payload: [String: String], done: @escaping ([String: Any], Error?) -> Void) {
+        DispatchQueue.global().async {
+            guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+                done([:], NSError(domain: "Tessera", code: 3))
+                return
+            }
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             if fd < 0 {
-                done([:])
+                done([:], NSError(domain: "Tessera", code: 4))
                 return
             }
             var addr = sockaddr_un()
@@ -171,18 +299,50 @@ final class DriveClient {
             }
             if connected != 0 {
                 Darwin.close(fd)
-                done([:])
+                done([:], NSError(domain: "NSPOSIXErrorDomain", code: Int(errno)))
                 return
             }
-            _ = line.withCString { Darwin.write(fd, $0, strlen($0)) }
-            var buffer = [UInt8](repeating: 0, count: 65536)
-            let n = Darwin.read(fd, &buffer, buffer.count)
+            var header = UInt32(body.count).bigEndian
+            let wroteHeader = withUnsafeBytes(of: &header) { Darwin.write(fd, $0.baseAddress, 4) }
+            let wroteBody = body.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, body.count) }
+            if wroteHeader != 4 || wroteBody != body.count {
+                Darwin.close(fd)
+                done([:], NSError(domain: "Tessera", code: 5))
+                return
+            }
+            var lenBuf = [UInt8](repeating: 0, count: 4)
+            if !Self.readFully(fd, into: &lenBuf) {
+                Darwin.close(fd)
+                done([:], NSError(domain: "Tessera", code: 6))
+                return
+            }
+            let length = Int(UInt32(lenBuf[0]) << 24 | UInt32(lenBuf[1]) << 16 | UInt32(lenBuf[2]) << 8 | UInt32(lenBuf[3]))
+            var payload = [UInt8](repeating: 0, count: max(length, 0))
+            if length > 0 && !Self.readFully(fd, into: &payload) {
+                Darwin.close(fd)
+                done([:], NSError(domain: "Tessera", code: 7))
+                return
+            }
             Darwin.close(fd)
-            if n > 0, let reply = try? JSONSerialization.jsonObject(with: Data(buffer[0..<n])) as? [String: Any] {
-                done(reply)
+            if let reply = try? JSONSerialization.jsonObject(with: Data(payload)) as? [String: Any] {
+                done(reply, nil)
             } else {
-                done([:])
+                done([:], NSError(domain: "Tessera", code: 8))
             }
         }
+    }
+
+    private static func readFully(_ fd: Int32, into buffer: inout [UInt8]) -> Bool {
+        var offset = 0
+        while offset < buffer.count {
+            let n = buffer.withUnsafeMutableBytes { ptr in
+                Darwin.read(fd, ptr.baseAddress!.advanced(by: offset), buffer.count - offset)
+            }
+            if n <= 0 {
+                return false
+            }
+            offset += n
+        }
+        return true
     }
 }

@@ -20,7 +20,7 @@ import { Viewer } from "../components/Viewer";
 import { acceptFileDrop, dropClientPoint, dropPlatform, externalDropAllowed, readDropFolder, uploadFolderForDrop, type RecentDrop } from "../drop";
 import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
-import { shown } from "../plain";
+import { plainTransferError, shown } from "../plain";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
 function detailsShown(settings: Settings): boolean {
@@ -202,7 +202,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             onNotice(finished.length === 1 ? "Transfer finished" : `${finished.length} transfers finished`);
           }
           if (failed.length) {
-            onNotice(failed[0].error || "A transfer failed");
+            onNotice(plainTransferError(failed[0].error));
             void onAccountRefresh();
           }
           return next;
@@ -266,7 +266,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   async function upload(paths: string[], dest = prefix) {
     const latest = (await onAccountRefresh()) ?? account;
     if (latest && !latest.gate.can_upload) {
-      onNotice(latest.gate.uploads_line || latest.gate.summary);
+      onNotice("Uploads are paused until you top up.");
       return;
     }
     try {
@@ -413,6 +413,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
 
   async function createFolder(event: FormEvent) {
     event.preventDefault();
+    if (folderName.includes("/") || folderName.includes("\\")) {
+      onNotice("Folder names can't contain / or \\.");
+      return;
+    }
     try {
       await invoke("create_folder", { parent: prefix, name: folderName });
       setNaming(false);
@@ -749,11 +753,11 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           <div className="grid">
             {entries?.map((entry) => (
               <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
-                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={0} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <div className={entry.entry_kind === "folder" ? "thumb folder-mark" : "thumb"}>
                   {entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}
                   {(entry.media === "video_native" || entry.media === "video_remux") && (
-                    <span className="play-badge" role="img" aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }}><Play size={16} /></span>
+                    <span className="play-badge" role="button" tabIndex={0} aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openEntry(entry); } }}><Play size={16} /></span>
                   )}
                   {entry.entry_kind !== "folder" && <span className="type-badge">{typeLabel(entry)}</span>}
                 </div>
@@ -767,7 +771,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             <div className="list-head"><span /><span /><span>Name</span><span>Size</span><span>Date</span></div>
             {entries?.map((entry) => (
               <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onKeyDown={(event) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
-                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} />
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={0} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <span className={entry.entry_kind === "folder" ? "list-thumb folder-mark" : "list-thumb"}>{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
                 <strong>{entry.name}</strong>
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)}</span>
@@ -788,7 +792,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           <span>{selected.length} selected</span>
           <button className="btn" aria-label="Download" onClick={() => download(selected)}><Download size={14} /><span className="bar-label">Download</span></button>
           <button className="btn" aria-label="Move" onClick={() => { setDestPath(""); setMoving(true); }}><FolderInput size={14} /><span className="bar-label">Move</span></button>
-          <button className="btn danger" aria-label="Move to trash" onClick={() => trash(selected)}><Trash2 size={14} /><span className="bar-label">Move to trash</span></button>
+          <button className="btn danger" aria-label="Move to Trash" onClick={() => trash(selected)}><Trash2 size={14} /><span className="bar-label">Move to Trash</span></button>
           <Tip text="Clear selection">
             <button type="button" className="icon-btn" aria-label="Clear selection" onClick={() => setSelected([])}><X size={14} /></button>
           </Tip>
@@ -822,7 +826,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             <dt>Size</dt><dd>{selectedEntry.entry_kind === "folder" ? (selectedEntry.size > 0 ? formatBytes(selectedEntry.size) : "Empty") : formatBytes(selectedEntry.size)}</dd>
             <dt>Type</dt><dd>{typeLabel(selectedEntry)}</dd>
             <dt>Modified</dt><dd>{formatRelative(selectedEntry.updated)} · {formatWhen(selectedEntry.updated)}</dd>
-            {selectedEntry.entry_kind === "file" && <><dt>SHA-256</dt><dd className="sha">{selectedEntry.sha256 || "—"}</dd></>}
+            {selectedEntry.entry_kind === "file" && <><dt>File fingerprint</dt><dd className="sha">{selectedEntry.sha256 || "—"}</dd></>}
           </dl>
           {selectedEntry.entry_kind === "folder" && <p className="legal">Includes everything inside this folder.</p>}
           {selectedEntry.entry_kind === "file" && (
@@ -858,12 +862,12 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           )}
           {menu.path && <button role="menuitem" onClick={() => download(menuPaths)}>Download</button>}
           {menu.path && <button role="menuitem" onClick={() => { setDestPath(""); setMoving(true); setMenu(null); }}>Move</button>}
-          {menu.path && <button role="menuitem" onClick={() => trash(menuPaths)}>Move to trash</button>}
+          {menu.path && <button role="menuitem" onClick={() => trash(menuPaths)}>Move to Trash</button>}
         </div>
         </>
       )}
       {collision && (
-        <Overlay labelledBy="move-collision-title">
+        <Overlay labelledBy="move-collision-title" onClose={() => setCollision(null)}>
           <div className="prompt">
             <h2 id="move-collision-title">{collisionTitle(collision.conflicts)}</h2>
             <p className="lede">{collisionBody(collision.conflicts, collision.dest)}</p>
@@ -876,12 +880,12 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         </Overlay>
       )}
       {moving && (
-        <Overlay label="Move">
+        <Overlay label="Move" onClose={() => setMoving(false)}>
           <form className="prompt" onSubmit={(event) => { event.preventDefault(); void moveTo(selected, destPath.trim()); }}>
             <h2>Move</h2>
             <p className="lede">Pick a folder, or leave the box empty for the top level.</p>
             <label htmlFor="move-dest">Destination folder</label>
-            <input id="move-dest" autoFocus value={destPath} onChange={(event) => setDestPath(event.target.value)} placeholder="Type a folder, or pick one" />
+            <input id="move-dest" type="text" autoFocus value={destPath} onChange={(event) => setDestPath(event.target.value)} placeholder="Type a folder, or pick one" />
             <div className="folder-picks" role="listbox" aria-label="Folders">
               <button type="button" className={destPath === "" ? "picked" : undefined} onClick={() => setDestPath("")}>Files</button>
               {moveFolders.map((folder) => (
@@ -896,12 +900,12 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         </Overlay>
       )}
       {naming && (
-        <Overlay label="New folder">
+        <Overlay label="New folder" onClose={() => setNaming(false)}>
           <form className="prompt" onSubmit={createFolder}>
             <h2>New folder</h2>
             <p className="lede">Creates an empty folder in the folder you are viewing.</p>
             <label htmlFor="folder-name">Name</label>
-            <input id="folder-name" autoFocus value={folderName} onChange={(event) => setFolderName(event.target.value)} />
+            <input id="folder-name" type="text" autoFocus value={folderName} onChange={(event) => setFolderName(event.target.value)} />
             <div className="actions">
               <button className="btn primary" disabled={!folderName.trim()}>Create</button>
               <button type="button" className="btn" onClick={() => setNaming(false)}>Cancel</button>

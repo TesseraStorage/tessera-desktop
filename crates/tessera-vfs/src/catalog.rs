@@ -1,5 +1,6 @@
 //! Drive store backed by `library.db` and the desktop object store.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,7 +8,7 @@ use tessera_model::catalog::ObjectKind;
 use tessera_model::metadata::FileMeta;
 use tessera_model::range_math::ByteRange;
 use tessera_model::{Database, ObjectStore, PauseGate};
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Result, VfsError};
@@ -18,19 +19,44 @@ pub struct CatalogStore {
     db: Arc<Database>,
     store: Arc<dyn ObjectStore>,
     runtime: Handle,
+    staging_dir: PathBuf,
 }
 
 impl CatalogStore {
-    pub fn new(db: Arc<Database>, store: Arc<dyn ObjectStore>, runtime: Handle) -> Self {
+    pub fn new(
+        db: Arc<Database>,
+        store: Arc<dyn ObjectStore>,
+        runtime: Handle,
+        staging_dir: PathBuf,
+    ) -> Self {
         Self {
             db,
             store,
             runtime,
+            staging_dir,
         }
     }
 
     fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| self.runtime.block_on(fut))
+        block_on_handle(&self.runtime, fut)
+    }
+}
+
+/// Run `fut` on `runtime`. `block_in_place` is only valid on a multi-thread
+/// Tokio worker; FUSE, Cloud Filter, and File Provider threads are plain OS
+/// threads and must call `Handle::block_on` directly.
+pub(crate) fn block_on_handle<T>(
+    runtime: &Handle,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let in_multi = Handle::try_current()
+        .ok()
+        .map(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if in_multi {
+        tokio::task::block_in_place(|| runtime.block_on(fut))
+    } else {
+        runtime.block_on(fut)
     }
 }
 
@@ -52,6 +78,19 @@ fn to_vfs(row: &tessera_model::ObjectRecord) -> VfsObject {
         size: row.size,
         mtime: parse_mtime(&row.mtime),
     }
+}
+
+fn unique_temp(dir: &Path, path: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        "up-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        &hash_bytes(path.as_bytes())[..12]
+    ))
 }
 
 impl VfsStore for CatalogStore {
@@ -110,11 +149,13 @@ impl VfsStore for CatalogStore {
     }
 
     fn upload(&self, path: &str, data: &[u8], mtime: SystemTime) -> Result<VfsObject> {
-        let tmp = std::env::temp_dir().join(format!(
-            "tessera-drive-up-{}-{}",
-            std::process::id(),
-            hash_bytes(path.as_bytes())
-        ));
+        std::fs::create_dir_all(&self.staging_dir).map_err(|e| VfsError::Message(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.staging_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = unique_temp(&self.staging_dir, path);
         std::fs::write(&tmp, data).map_err(|e| VfsError::Message(e.to_string()))?;
         let sha = hash_bytes(data);
         let meta = FileMeta {
@@ -183,4 +224,28 @@ fn hostname_fallback() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "device".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_on_handle;
+    use tokio::runtime::Runtime;
+
+    #[test]
+    fn block_on_from_plain_thread() {
+        let rt = Runtime::new().unwrap();
+        let handle = rt.handle().clone();
+        let join = std::thread::spawn(move || {
+            block_on_handle(&handle, async { 7u32 })
+        });
+        assert_eq!(join.join().unwrap(), 7);
+    }
+
+    #[test]
+    fn block_on_inside_multi_thread_runtime() {
+        let rt = Runtime::new().unwrap();
+        let handle = rt.handle().clone();
+        let value = rt.block_on(async move { block_on_handle(&handle, async { 11u32 }) });
+        assert_eq!(value, 11);
+    }
 }

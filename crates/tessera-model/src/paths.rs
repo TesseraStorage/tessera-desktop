@@ -29,13 +29,13 @@ pub const SLAB_BYTES: u64 = 40 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PathError {
-    #[error("empty path")]
+    #[error("That name can't be used.")]
     Empty,
-    #[error("absolute path not allowed: {0}")]
+    #[error("That name can't be used.")]
     Absolute(String),
-    #[error("path escapes its root: {0}")]
+    #[error("That name can't be used.")]
     Escape(String),
-    #[error("\"{0}\" is inside a reserved Tessera folder")]
+    #[error("That folder is reserved for Tessera.")]
     Reserved(String),
 }
 

@@ -32,7 +32,7 @@ test("signs in and shows files, playback, and the balance block", async ({ page 
   await page.getByLabel("Recovery phrase").fill("one two three four five six seven eight nine ten eleven twelve");
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("button", { name: "harbor.mp4" })).toBeVisible();
-  await expect(page.getByText("Your free upload is used. You can still download once. Top up to upload more.")).toBeVisible();
+  await expect(page.getByText("Your technical validation upload is used. You can still download once. Top up to upload more.")).toBeVisible();
   await page.screenshot({ path: `${shots}/02-files.png` });
 
   await page.getByRole("button", { name: "List" }).click();

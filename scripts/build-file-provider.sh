@@ -23,4 +23,13 @@ xcrun swiftc \
   -application-extension \
   -o "$out/Contents/MacOS/TesseraFileProvider" \
   "$src/FileProviderExtension.swift"
+mkdir -p "$root/target/release" "$root/target/debug"
+xcrun swiftc \
+  -sdk "$sdk" \
+  -target "$(uname -m)-apple-macosx26.0" \
+  -framework FileProvider \
+  -framework Foundation \
+  -o "$root/target/release/tessera-register-domain" \
+  "$src/RegisterDomain.swift"
+cp "$root/target/release/tessera-register-domain" "$root/target/debug/tessera-register-domain"
 echo "built $out"

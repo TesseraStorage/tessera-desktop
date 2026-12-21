@@ -199,3 +199,174 @@ fn setattr_truncate_to_zero_and_nonzero() {
     vfs.setattr_size("edit.txt", 4).unwrap();
     assert_eq!(vfs.stat("edit.txt").unwrap().size, 4);
 }
+
+#[test]
+fn write_uploads_while_mounted_without_close() {
+    let store = Arc::new(MemStore::new());
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    let mut h = vfs
+        .open_handle(
+            "live.txt",
+            OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    h.write_at(b"still-mounted", 0).unwrap();
+    h.close().unwrap();
+    let start = std::time::Instant::now();
+    while store.content("live.txt").is_none() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(store.content("live.txt").as_deref(), Some(&b"still-mounted"[..]));
+}
+
+#[test]
+fn setattr_truncate_uploads_without_close() {
+    let store = Arc::new(MemStore::new());
+    store.put("edit.txt", "hello world");
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    vfs.setattr_size("edit.txt", 5).unwrap();
+    let start = std::time::Instant::now();
+    while store.content("edit.txt").as_deref() != Some(&b"hello"[..])
+        && start.elapsed() < Duration::from_secs(3)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(store.content("edit.txt").as_deref(), Some(&b"hello"[..]));
+}
+
+#[test]
+fn rename_keeps_pending_upload() {
+    let store = Arc::new(MemStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::open(
+        Arc::clone(&store) as Arc<dyn VfsStore>,
+        Options {
+            cache_dir: dir.path().join("cache"),
+            staging_dir: dir.path().join("staging"),
+            debounce: Duration::from_secs(3600),
+            persist_cache: true,
+            device: "testhost".into(),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut h = vfs
+        .open_handle(
+            "tmp-save",
+            OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    h.write_at(b"atomic", 0).unwrap();
+    h.close().unwrap();
+    vfs.rename("tmp-save", "final.txt").unwrap();
+    vfs.flush_now("final.txt").unwrap();
+    assert_eq!(store.content("final.txt").as_deref(), Some(&b"atomic"[..]));
+}
+
+struct SlowStore {
+    inner: Arc<MemStore>,
+    delay: Duration,
+}
+
+impl VfsStore for SlowStore {
+    fn list(&self) -> tessera_vfs::Result<Vec<tessera_vfs::VfsObject>> {
+        self.inner.list()
+    }
+    fn read_range(
+        &self,
+        obj: &tessera_vfs::VfsObject,
+        offset: u64,
+        length: u64,
+    ) -> tessera_vfs::Result<Vec<u8>> {
+        self.inner.read_range(obj, offset, length)
+    }
+    fn upload(
+        &self,
+        path: &str,
+        data: &[u8],
+        mtime: std::time::SystemTime,
+    ) -> tessera_vfs::Result<tessera_vfs::VfsObject> {
+        std::thread::sleep(self.delay);
+        self.inner.upload(path, data, mtime)
+    }
+    fn reattach(
+        &self,
+        obj: &tessera_vfs::VfsObject,
+        new_path: &str,
+    ) -> tessera_vfs::Result<tessera_vfs::VfsObject> {
+        self.inner.reattach(obj, new_path)
+    }
+    fn trash(&self, obj: &tessera_vfs::VfsObject) -> tessera_vfs::Result<()> {
+        self.inner.trash(obj)
+    }
+}
+
+#[test]
+fn concurrent_write_during_upload_is_kept() {
+    let inner = Arc::new(MemStore::new());
+    let store = Arc::new(SlowStore {
+        inner: Arc::clone(&inner),
+        delay: Duration::from_millis(250),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::open(
+        store,
+        Options {
+            cache_dir: dir.path().join("cache"),
+            staging_dir: dir.path().join("staging"),
+            debounce: Duration::from_millis(20),
+            persist_cache: true,
+            device: "testhost".into(),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut h = vfs
+        .open_handle(
+            "race.txt",
+            OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    h.write_at(b"first", 0).unwrap();
+    h.close().unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    let mut h = vfs
+        .open_handle(
+            "race.txt",
+            OpenFlags {
+                read: true,
+                write: true,
+                create: false,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    h.write_at(b"second", 0).unwrap();
+    h.close().unwrap();
+    let start = std::time::Instant::now();
+    while inner.content("race.txt").as_deref() != Some(&b"second"[..])
+        && start.elapsed() < Duration::from_secs(4)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(inner.content("race.txt").as_deref(), Some(&b"second"[..]));
+}

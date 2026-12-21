@@ -35,7 +35,7 @@ impl DiskCache {
     pub fn open(dir: impl AsRef<Path>, max_bytes: u64, block_size: u64) -> std::io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        Ok(Self {
+        let cache = Self {
             dir,
             max_bytes: AtomicU64::new(max_bytes.max(1)),
             block_size: block_size.max(1),
@@ -44,7 +44,63 @@ impl DiskCache {
                 order: VecDeque::new(),
                 items: HashMap::new(),
             }),
-        })
+        };
+        cache.scan_existing();
+        Ok(cache)
+    }
+
+    fn scan_existing(&self) {
+        let mut inner = self.inner.lock();
+        let Ok(prefixes) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for prefix in prefixes.flatten() {
+            let prefix_path = prefix.path();
+            if !prefix_path.is_dir() {
+                continue;
+            }
+            let Ok(blocks) = fs::read_dir(&prefix_path) else {
+                continue;
+            };
+            for block in blocks.flatten() {
+                let path = block.path();
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(block_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(block_id) = block_name.parse::<u64>() else {
+                    continue;
+                };
+                // Disk names are hashes, not object ids. Track by the on-disk
+                // key so the LRU budget still counts persisted files.
+                let id = format!(
+                    "{}:{}",
+                    prefix_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(""),
+                    block_id
+                );
+                let key = CacheKey { id, block: block_id };
+                if inner.items.contains_key(&key) {
+                    continue;
+                }
+                inner.items.insert(
+                    key.clone(),
+                    CacheEnt {
+                        size: meta.len(),
+                    },
+                );
+                inner.used += meta.len();
+                inner.order.push_back(key);
+            }
+        }
+        self.evict_locked(&mut inner);
     }
 
     pub fn block_size(&self) -> u64 {

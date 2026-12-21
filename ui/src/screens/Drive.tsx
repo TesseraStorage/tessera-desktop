@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { HardDrive } from "lucide-react";
+import { HardDrive, Loader2 } from "lucide-react";
 import { invoke } from "../api";
+import { Choice } from "../components/Choice";
 import { formatBytes } from "../format";
 import { shown } from "../plain";
 import type { Account, DriveStatus } from "../types";
 
 const LIMITS = [
-  { bytes: 512 * 1024 * 1024, label: "512 MB" },
-  { bytes: 2 * 1024 * 1024 * 1024, label: "2 GB" },
-  { bytes: 8 * 1024 * 1024 * 1024, label: "8 GB" },
+  { value: String(512 * 1024 * 1024), label: "512 MB" },
+  { value: String(2 * 1024 * 1024 * 1024), label: "2 GB" },
+  { value: String(8 * 1024 * 1024 * 1024), label: "8 GB" },
 ];
 
 function pillClass(phase: string): string {
@@ -16,6 +17,13 @@ function pillClass(phase: string): string {
   if (phase === "Read-only" || phase === "Approval needed") return "drive-pill warn";
   if (phase === "Connecting" || phase === "Paused") return "drive-pill wait";
   return "drive-pill";
+}
+
+function fileManagerName(openLabel?: string): string {
+  if (openLabel?.includes("Finder")) return "Finder";
+  if (openLabel?.includes("Explorer")) return "File Explorer";
+  if (openLabel?.includes("Files")) return "Files";
+  return "your file manager";
 }
 
 export function DriveScreen({
@@ -27,6 +35,8 @@ export function DriveScreen({
 }) {
   const [status, setStatus] = useState<DriveStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [ready, setReady] = useState(false);
   const lowBalance = Boolean(account && !account.gate.can_upload);
   const enabled = Boolean(status && status.phase !== "Off");
   const needsApproval = Boolean(status?.needs_approval);
@@ -36,6 +46,8 @@ export function DriveScreen({
       setStatus(await invoke<DriveStatus>("drive_status"));
     } catch (err) {
       onNotice(shown(err));
+    } finally {
+      setReady(true);
     }
   }, [onNotice]);
 
@@ -69,10 +81,14 @@ export function DriveScreen({
   }
 
   async function clearCache() {
+    setClearing(true);
     try {
       setStatus(await invoke<DriveStatus>("drive_clear_cache"));
+      onNotice("Downloaded copies removed.");
     } catch (err) {
       onNotice(shown(err));
+    } finally {
+      setClearing(false);
     }
   }
 
@@ -83,9 +99,17 @@ export function DriveScreen({
     ? "Approval needed"
     : lowBalance && enabled
       ? "Read-only"
-      : status?.phase === "Read-only — add funds to save changes"
-        ? "Read-only"
-        : (status?.phase ?? "Off");
+      : (status?.phase ?? "Off");
+  const manager = fileManagerName(status?.open_label);
+
+  if (!ready) {
+    return (
+      <div className="content drive-screen">
+        <h1>Drive</h1>
+        <p className="lede" role="status">Loading Drive…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="content drive-screen">
@@ -96,14 +120,17 @@ export function DriveScreen({
         </div>
         <span className={pillClass(phase)}>{phase}</span>
       </div>
-      {(lowBalance || phase.startsWith("Read-only")) && (
+      {enabled && (lowBalance || phase.startsWith("Read-only")) && (
         <div className="banner" role="status">
           <p>You can still open files. Saving changes waits until you add funds.</p>
+          <button className="btn" type="button" onClick={() => void invoke("open_dashboard").catch((err) => onNotice(shown(err)))}>
+            Top up
+          </button>
         </div>
       )}
       {status?.needs_approval && (
         <div className="banner" role="status">
-          <p>This computer needs to approve Tessera Drive before it can appear in Finder. You can keep using Tessera in this window.</p>
+          <p>This computer needs to approve Tessera Drive before it can appear in {manager}. You can keep using Tessera in this window.</p>
         </div>
       )}
       <section className="drive-card">
@@ -132,13 +159,13 @@ export function DriveScreen({
                 {status?.open_label ?? "Open in Files"}
               </button>
               <button className="btn" type="button" disabled={busy || !status} onClick={() => void toggle()}>
-                Turn off Tessera Drive
+                {busy ? <><Loader2 size={14} className="spin" /> Turning off…</> : "Turn off Tessera Drive"}
               </button>
             </>
           ) : (
             <>
               <button className="btn primary" type="button" disabled={busy || !status} onClick={() => void toggle()}>
-                Turn on Tessera Drive
+                {busy ? <><Loader2 size={14} className="spin" /> Turning on…</> : "Turn on Tessera Drive"}
               </button>
               <button className="btn" type="button" disabled>
                 {status?.open_label ?? "Open in Files"}
@@ -152,27 +179,31 @@ export function DriveScreen({
         <p className="lede">
           {formatBytes(used)} of {formatBytes(limit)} kept for recently opened files.
         </p>
-        <div className="drive-bar" aria-hidden="true">
+        <div
+          className="drive-bar"
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label="Space used for recently opened files"
+        >
           <span style={{ width: `${pct}%` }} />
         </div>
         <label htmlFor="drive-cache-limit">Keep up to</label>
-        <select
+        <Choice
           id="drive-cache-limit"
+          label="Keep up to"
           value={String(limit)}
-          onChange={(event) => void setLimit(Number(event.target.value))}
-        >
-          {LIMITS.map((item) => (
-            <option key={item.bytes} value={item.bytes}>
-              {item.label}
-            </option>
-          ))}
-          {!LIMITS.some((item) => item.bytes === limit) && (
-            <option value={limit}>{formatBytes(limit)}</option>
-          )}
-        </select>
+          options={
+            LIMITS.some((item) => item.value === String(limit))
+              ? LIMITS
+              : [...LIMITS, { value: String(limit), label: formatBytes(limit) }]
+          }
+          onChange={(value) => void setLimit(Number(value))}
+        />
         <div className="sync-actions">
-          <button className="btn" type="button" onClick={() => void clearCache()}>
-            Clear local cache
+          <button className="btn" type="button" disabled={clearing} onClick={() => void clearCache()}>
+            {clearing ? <><Loader2 size={14} className="spin" /> Removing…</> : "Remove downloaded copies"}
           </button>
         </div>
       </section>

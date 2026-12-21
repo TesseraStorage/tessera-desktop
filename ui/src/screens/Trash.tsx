@@ -3,9 +3,9 @@ import { Loader2 } from "lucide-react";
 import { invoke, listenBulk } from "../api";
 import { libraryChanged } from "../library";
 import { Overlay } from "../components/Overlay";
-import { holdWindowFullscreen } from "../fullscreen";
 import { emptyTrashConfirm, emptyTrashResult, emptyingTrash, withoutIds, type BulkReport } from "../bulk";
 import { formatBytes, formatDay, formatWhen } from "../format";
+import { shown } from "../plain";
 import type { Entry } from "../types";
 
 export function TrashScreen({ onNotice }: { onNotice: (message: string) => void }) {
@@ -15,23 +15,16 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
   const [done, setDone] = useState(0);
   const [total, setTotal] = useState(0);
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Entry | null>(null);
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
-    invoke<Entry[]>("trash_list").then(setEntries).catch(() => onNotice("Couldn't open Trash. Try again."));
+    invoke<Entry[]>("trash_list")
+      .then(setEntries)
+      .catch(() => onNotice("Couldn't open Trash. Try again."))
+      .finally(() => setReady(true));
   }, [onNotice]);
-
-  useEffect(() => {
-    if (!confirming) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        void holdWindowFullscreen();
-        setConfirming(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirming]);
 
   async function reload() {
     const next = await invoke<Entry[]>("trash_list").catch(() => null);
@@ -56,9 +49,9 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
       await reload();
       libraryChanged();
       onNotice(emptyTrashResult(failed.length, report?.total ?? count));
-    } catch {
+    } catch (err) {
       await reload();
-      onNotice("Couldn't empty Trash. Try again.");
+      onNotice(shown(err) || "Couldn't empty Trash. Try again.");
     } finally {
       stop();
       setEmptying(false);
@@ -66,7 +59,7 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
   }
 
   async function restore(entry: Entry) {
-    if (!entry.object_id || emptying || restoring) return;
+    if (!entry.object_id || emptying || restoring || deleting) return;
     setRestoring(entry.object_id);
     onNotice("Restoring…");
     try {
@@ -81,11 +74,12 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
     }
   }
 
-  const busy = emptying || restoring !== null;
+  const busy = emptying || restoring !== null || deleting !== null;
 
   async function deleteForever(entry: Entry) {
     if (!entry.object_id || busy) return;
-    setRestoring(entry.object_id);
+    setPendingDelete(null);
+    setDeleting(entry.object_id);
     try {
       await invoke("trash_delete", { objectId: entry.object_id });
       libraryChanged();
@@ -94,19 +88,32 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
       onNotice("Couldn't delete that file. It is still in Trash.");
     } finally {
       await reload();
-      setRestoring(null);
+      setDeleting(null);
     }
   }
 
+  if (!ready) {
+    return (
+      <div className="content trash-page">
+        <div className="sync-head">
+          <h1>Trash</h1>
+        </div>
+        <p className="lede" role="status">Loading Trash…</p>
+      </div>
+    );
+  }
+
   return (
-    <div className="content account trash-page">
-      <div className="toolbar" style={{ paddingLeft: 0 }}>
-        <h1 style={{ marginRight: "auto" }}>Trash</h1>
+    <div className="content trash-page">
+      <div className="sync-head">
+        <div>
+          <h1>Trash</h1>
+          {entries.length > 0 && <p className="lede trash-rule">Files stay in Trash until you delete them permanently.</p>}
+        </div>
         <button className="btn danger-fill" disabled={entries.length === 0 || busy} onClick={() => setConfirming(true)}>
-          {emptying ? <><Loader2 size={14} className="spin" /> Emptying trash…</> : "Empty trash"}
+          {emptying ? <><Loader2 size={14} className="spin" /> Emptying Trash…</> : "Empty Trash"}
         </button>
       </div>
-      {entries.length > 0 && <p className="lede trash-rule">Files stay in Trash until you delete them permanently.</p>}
       {emptying && (
         <div className="banner progress" role="status">
           <Loader2 size={16} className="spin" />
@@ -127,19 +134,33 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
               <button className="btn" disabled={busy} onClick={() => restore(entry)}>
                 {restoring === entry.object_id ? <><Loader2 size={14} className="spin" /> Restoring…</> : "Restore"}
               </button>
-              <button className="btn danger" disabled={busy} onClick={() => void deleteForever(entry)}>Delete forever</button>
+              <button className="btn danger" disabled={busy} onClick={() => setPendingDelete(entry)}>
+                {deleting === entry.object_id ? <><Loader2 size={14} className="spin" /> Deleting…</> : "Delete forever"}
+              </button>
             </span>
           </div>
         ))}
       </div>
       {confirming && (
-        <Overlay labelledBy="empty-trash-title">
+        <Overlay labelledBy="empty-trash-title" onClose={() => setConfirming(false)}>
           <div className="prompt">
-            <h2 id="empty-trash-title">Empty trash</h2>
+            <h2 id="empty-trash-title">Empty Trash</h2>
             <p className="lede">{emptyTrashConfirm(entries.length)}</p>
             <div className="actions">
               <button type="button" className="btn" autoFocus onClick={() => setConfirming(false)}>Cancel</button>
-              <button type="button" className="btn danger" onClick={() => void confirmEmpty()}>Empty trash</button>
+              <button type="button" className="btn danger" onClick={() => void confirmEmpty()}>Empty Trash</button>
+            </div>
+          </div>
+        </Overlay>
+      )}
+      {pendingDelete && (
+        <Overlay labelledBy="delete-forever-title" onClose={() => setPendingDelete(null)}>
+          <div className="prompt">
+            <h2 id="delete-forever-title">Delete forever</h2>
+            <p className="lede">Delete {pendingDelete.name} forever? This can't be undone.</p>
+            <div className="actions">
+              <button type="button" className="btn" autoFocus onClick={() => setPendingDelete(null)}>Cancel</button>
+              <button type="button" className="btn danger" onClick={() => void deleteForever(pendingDelete)}>Delete forever</button>
             </div>
           </div>
         </Overlay>

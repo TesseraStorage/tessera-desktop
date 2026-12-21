@@ -13,11 +13,11 @@ export interface BulkTick {
 
 export function emptyTrashConfirm(count: number): string {
   const items = count === 1 ? "1 item" : `${count} items`;
-  return `Permanently delete ${items} in the trash? This can't be undone.`;
+  return `Permanently delete ${items} in Trash? This can't be undone.`;
 }
 
 export function emptyingTrash(done: number, total: number): string {
-  return `Emptying trash… ${done} of ${total}`;
+  return `Emptying Trash… ${done} of ${total}`;
 }
 
 export function emptyTrashResult(failed: number, total: number): string {

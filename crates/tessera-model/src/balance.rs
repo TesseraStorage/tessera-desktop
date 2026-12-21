@@ -44,14 +44,14 @@ impl TransferGate {
         if let Some(limit) = self.oversize_limit {
             if size > limit {
                 return Some(format!(
-                    "Technical validation allows one upload of up to 40 MiB. This file is {}. Top up at https://tessera.storage/topup to upload larger files.",
+                    "During technical validation, one upload can be up to 40 MB. This file is {}. Top up to upload larger files.",
                     format_bytes(size)
                 ));
             }
         }
         if !self.can_upload {
             return Some(if self.uploads_line.is_empty() {
-                "Uploads are blocked until you top up. https://tessera.storage/topup".into()
+                "Uploads are paused until you top up.".into()
             } else {
                 self.uploads_line.clone()
             });
@@ -64,7 +64,7 @@ impl TransferGate {
             None
         } else {
             Some(
-                "Downloads are blocked until you top up. Add funds at https://tessera.storage/topup."
+                "Downloads are paused until you top up."
                     .into(),
             )
         }
@@ -126,7 +126,7 @@ pub fn gate_from_account(account: &Value) -> TransferGate {
     };
 
     if free_trial && state == "free_trial" && can_upload {
-        gate.summary = "Technical validation: one upload of up to 40 MiB and one download. Balance stays $0.00.".into();
+        gate.summary = "During technical validation, one upload can be up to 40 MB and one download. Balance stays $0.00.".into();
         gate.uploads_line = "Uploads: allowed now, no top-up needed".into();
         if zero {
             gate.oversize_limit = Some(SLAB_BYTES);
@@ -136,7 +136,7 @@ pub fn gate_from_account(account: &Value) -> TransferGate {
         // the server also sets top_up_required for further uploads.
         gate.summary = "Technical validation: upload used; your one download is still available. Balance stays $0.00. Top up to upload again.".into();
         gate.uploads_line =
-            "Uploads: blocked until you top up. https://tessera.storage/topup".into();
+            "Uploads are paused until you top up.".into();
         gate.can_upload = false;
         if !download_used {
             gate.can_download = true;
@@ -150,7 +150,7 @@ pub fn gate_from_account(account: &Value) -> TransferGate {
             gate.summary = "Your balance is too low for this transfer. Top up to continue.".into();
         }
         gate.uploads_line =
-            "Uploads: blocked until you top up. https://tessera.storage/topup".into();
+            "Uploads are paused until you top up.".into();
         if !can_download {
             gate.can_download = false;
         }
@@ -189,7 +189,7 @@ pub fn credit_is_zero(raw: &str) -> bool {
 }
 
 pub fn format_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = n as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -336,7 +336,7 @@ mod tests {
         assert!(gate
             .upload_block_reason(SLAB_BYTES + 1)
             .unwrap()
-            .contains("40 MiB"));
+            .contains("40 MB"));
     }
 
     #[test]

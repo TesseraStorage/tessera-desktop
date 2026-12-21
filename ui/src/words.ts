@@ -7,10 +7,10 @@ export function plainGateBanner(summary: string, canUpload: boolean, canDownload
   const text = summary.toLowerCase();
   const validation = text.includes("technical validation") || text.includes("upload used") || text.includes("free trial");
   if (validation && !canUpload && canDownload) {
-    return "Your free upload is used. You can still download once. Top up to upload more.";
+    return "Your technical validation upload is used. You can still download once. Top up to upload more.";
   }
   if (validation && !canUpload && !canDownload) {
-    return "Your free upload and download are used. Top up to continue.";
+    return "Your technical validation upload and download are used. Top up to continue.";
   }
   if (!canUpload && !canDownload) return "Uploads and downloads are paused. Top up to continue.";
   if (!canUpload) return UPLOADS_PAUSED;

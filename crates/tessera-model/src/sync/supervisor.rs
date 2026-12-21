@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::engine::{SyncEngine, LOW_BALANCE_PAUSE};
 use super::persist::StoredRoot;
@@ -15,6 +16,8 @@ use super::watch::{upload_backoff, FolderWatch, POLL_INTERVAL};
 use crate::balance::TransferGate;
 use crate::db::{now_stamp, Database};
 use crate::store::ObjectStore;
+
+const SAVED_LIST_ERROR: &str = "Tessera couldn't read its saved file list. Try again.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncRoot {
@@ -72,6 +75,11 @@ impl SyncMode {
     }
 }
 
+struct RootGuard {
+    lock: Arc<AsyncMutex<()>>,
+    cancel: CancellationToken,
+}
+
 pub struct SyncSupervisor {
     db: Arc<Database>,
     store: Mutex<Option<Arc<dyn SyncStore>>>,
@@ -82,6 +90,7 @@ pub struct SyncSupervisor {
     wake: Notify,
     running: AtomicBool,
     low_balance_failures: Mutex<u32>,
+    roots: Mutex<HashMap<String, RootGuard>>,
 }
 
 impl SyncSupervisor {
@@ -96,6 +105,7 @@ impl SyncSupervisor {
             wake: Notify::new(),
             running: AtomicBool::new(false),
             low_balance_failures: Mutex::new(0),
+            roots: Mutex::new(HashMap::new()),
         })
     }
 
@@ -106,6 +116,13 @@ impl SyncSupervisor {
 
     pub fn detach_store(&self) {
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn clear_statuses(&self) {
+        self.statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn set_gate(&self, gate: TransferGate) {
@@ -125,14 +142,37 @@ impl SyncSupervisor {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_waiters();
-        self.running.store(false, Ordering::SeqCst);
+        let guards = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        for guard in guards.values() {
+            guard.cancel.cancel();
+        }
+    }
+
+    fn root_guard(&self, id: &str) -> RootGuard {
+        let mut roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = roots.entry(id.to_string()).or_insert_with(|| RootGuard {
+            lock: Arc::new(AsyncMutex::new(())),
+            cancel: CancellationToken::new(),
+        });
+        RootGuard {
+            lock: Arc::clone(&entry.lock),
+            cancel: entry.cancel.clone(),
+        }
+    }
+
+    fn root_exists(&self, id: &str) -> bool {
+        self.db
+            .list_sync_roots()
+            .ok()
+            .map(|roots| roots.iter().any(|r| r.id == id))
+            .unwrap_or(false)
     }
 
     pub fn list_roots(&self) -> Result<Vec<SyncRoot>, String> {
         Ok(self
             .db
             .list_sync_roots()
-            .map_err(|e| e.to_string())?
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?
             .into_iter()
             .map(|r| SyncRoot {
                 id: r.id,
@@ -153,7 +193,9 @@ impl SyncSupervisor {
             .into_iter()
             .map(|root| {
                 if let Some(status) = cached.get(&root.id) {
-                    return status.clone();
+                    let mut status = status.clone();
+                    status.paused = root.paused;
+                    return status;
                 }
                 default_status(&root, &gate)
             })
@@ -196,10 +238,13 @@ impl SyncSupervisor {
         if remote.is_empty() {
             return Err("Enter a name for the folder on Tessera.".into());
         }
+        if remote.contains('/') || remote.contains('\\') {
+            return Err("Folder names can't contain / or \\.".into());
+        }
         if self
             .db
             .list_sync_roots()
-            .map_err(|e| e.to_string())?
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?
             .iter()
             .any(|r| r.local_path == local_path)
         {
@@ -219,7 +264,10 @@ impl SyncSupervisor {
             last_sync: None,
             adopt: String::new(),
         };
-        self.db.insert_sync_root(&stored).map_err(|e| e.to_string())?;
+        self.db
+            .insert_sync_root(&stored)
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?;
+        let _ = self.root_guard(&id);
         self.wake.notify_waiters();
         Ok(SyncRoot {
             id,
@@ -232,7 +280,17 @@ impl SyncSupervisor {
     }
 
     pub fn remove_root(&self, id: &str) -> Result<(), String> {
-        self.db.delete_sync_root(id).map_err(|e| e.to_string())?;
+        if let Some(guard) = self
+            .roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
+            guard.cancel.cancel();
+        }
+        self.db
+            .delete_sync_root(id)
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?;
         self.statuses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -244,7 +302,16 @@ impl SyncSupervisor {
     pub fn set_paused(&self, id: &str, paused: bool) -> Result<(), String> {
         self.db
             .update_sync_root_flags(id, None, Some(paused), None)
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?;
+        if let Ok(roots) = self.db.list_sync_roots() {
+            if let Some(root) = roots.into_iter().find(|r| r.id == id) {
+                if paused {
+                    self.set_status(&root, "Paused", "Sync is paused for this folder.", 0, 0);
+                } else {
+                    self.set_status(&root, "Up to date", "Up to date", 0, 0);
+                }
+            }
+        }
         self.wake.notify_waiters();
         Ok(())
     }
@@ -252,11 +319,14 @@ impl SyncSupervisor {
     pub fn dismiss_conflict(&self, root_id: &str, original: &str) -> Result<(), String> {
         self.db
             .dismiss_sync_conflict(root_id, original)
-            .map_err(|e| e.to_string())
+            .map_err(|_| "Couldn't check this folder's sync. Try again.".to_string())
     }
 
     pub async fn sync_now(&self, id: Option<&str>) -> Result<(), String> {
-        let roots = self.db.list_sync_roots().map_err(|e| e.to_string())?;
+        let roots = self
+            .db
+            .list_sync_roots()
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?;
         for root in roots {
             if let Some(want) = id {
                 if root.id != want {
@@ -272,6 +342,8 @@ impl SyncSupervisor {
     }
 
     async fn run_loop(self: Arc<Self>) {
+        let mut watch: Option<FolderWatch> = None;
+        let mut watched: Vec<std::path::PathBuf> = Vec::new();
         while !self.stop.load(Ordering::SeqCst) {
             let roots = self.db.list_sync_roots().unwrap_or_default();
             let paths: Vec<_> = roots
@@ -279,7 +351,10 @@ impl SyncSupervisor {
                 .filter(|r| r.enabled && !r.paused)
                 .map(|r| std::path::PathBuf::from(&r.local_path))
                 .collect();
-            let watch = FolderWatch::start(&paths);
+            if watch.is_none() || watched != paths {
+                watch = FolderWatch::start(&paths);
+                watched = paths;
+            }
             let failures = *self
                 .low_balance_failures
                 .lock()
@@ -289,19 +364,36 @@ impl SyncSupervisor {
             } else {
                 POLL_INTERVAL
             };
-            if let Some(watch) = watch {
-                let _ = tokio::task::spawn_blocking(move || watch.wait_for_change(wait)).await;
+            if let Some(current) = watch.take() {
+                let waiter = std::sync::Arc::new(current);
+                let waiter_for_wait = std::sync::Arc::clone(&waiter);
+                tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = tokio::task::spawn_blocking(move || {
+                        waiter_for_wait.wait_for_change(wait);
+                    }) => {}
+                }
+                watch = std::sync::Arc::try_unwrap(waiter).ok();
             } else {
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
             let _ = self.sync_now(None).await;
         }
+        self.running.store(false, Ordering::SeqCst);
     }
 
     async fn sync_root(&self, root: &StoredRoot) {
+        let guard = self.root_guard(&root.id);
+        let _lock = guard.lock.lock().await;
+        if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
+            return;
+        }
         if root.paused {
             self.set_status(root, "Paused", "Sync is paused for this folder.", 0, 0);
             return;
@@ -329,6 +421,9 @@ impl SyncSupervisor {
         engine.balance_blocked = !gate.can_upload;
         match engine.sync_once().await {
             Ok(result) => {
+                if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
+                    return;
+                }
                 let _ = self.db.save_sync_state(&engine.state);
                 let _ = self.db.update_sync_root_flags(
                     &root.id,
@@ -371,6 +466,9 @@ impl SyncSupervisor {
                 }
             }
             Err(_) => {
+                if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
+                    return;
+                }
                 self.set_status(
                     root,
                     "Needs attention",
@@ -385,6 +483,9 @@ impl SyncSupervisor {
     }
 
     fn set_status(&self, root: &StoredRoot, status: &str, detail: &str, done: u32, total: u32) {
+        if !self.root_exists(&root.id) {
+            return;
+        }
         self.statuses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -392,7 +493,7 @@ impl SyncSupervisor {
                 root.id.clone(),
                 SyncRootStatus {
                     id: root.id.clone(),
-                    local_path: folder_label(&root.local_path),
+                    local_path: root.local_path.clone(),
                     remote_name: root.remote_prefix.clone(),
                     mode: root.mode.clone(),
                     paused: root.paused,
@@ -418,7 +519,7 @@ fn default_status(root: &StoredRoot, gate: &TransferGate) -> SyncRootStatus {
     };
     SyncRootStatus {
         id: root.id.clone(),
-        local_path: folder_label(&root.local_path),
+        local_path: root.local_path.clone(),
         remote_name: root.remote_prefix.clone(),
         mode: root.mode.clone(),
         paused: root.paused,

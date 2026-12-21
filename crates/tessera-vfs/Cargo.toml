@@ -18,7 +18,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 tessera-model.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "io-util", "fs", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net"] }
 tokio-util = { version = "0.7", features = ["io"] }
 unicode-normalization = "0.1"
 

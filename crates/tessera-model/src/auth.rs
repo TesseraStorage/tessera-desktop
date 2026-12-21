@@ -12,11 +12,11 @@ pub enum Phase {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AuthError {
-    #[error("a recovery phrase has 12 words (got {0})")]
+    #[error("A recovery phrase has 12 words. Check how many you typed.")]
     WordCount(usize),
-    #[error("the confirmation does not match the recovery phrase")]
+    #[error("The confirmation doesn't match the recovery phrase.")]
     Mismatch,
-    #[error("there is no phrase waiting to be confirmed")]
+    #[error("There's no recovery phrase waiting to be confirmed.")]
     NothingToConfirm,
 }
 
