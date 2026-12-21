@@ -1,3 +1,4 @@
+import Darwin
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
@@ -148,7 +149,7 @@ final class DriveClient {
                 return
             }
             line.append("\n")
-            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             if fd < 0 {
                 done([:])
                 return
@@ -165,18 +166,18 @@ final class DriveClient {
             }
             let connected = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
             if connected != 0 {
-                close(fd)
+                Darwin.close(fd)
                 done([:])
                 return
             }
-            _ = line.withCString { write(fd, $0, strlen($0)) }
+            _ = line.withCString { Darwin.write(fd, $0, strlen($0)) }
             var buffer = [UInt8](repeating: 0, count: 65536)
-            let n = read(fd, &buffer, buffer.count)
-            close(fd)
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            Darwin.close(fd)
             if n > 0, let reply = try? JSONSerialization.jsonObject(with: Data(buffer[0..<n])) as? [String: Any] {
                 done(reply)
             } else {

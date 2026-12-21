@@ -8,20 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfDisconnectSyncRoot, CfExecute, CfRegisterSyncRoot, CfUnregisterSyncRoot,
     CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA,
     CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_HARDLINK_POLICY_NONE,
-    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_PARTIAL, CF_INSYNC_POLICY_TRACK_ALL,
-    CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_TYPE_TRANSFER_DATA,
-    CF_POPULATION_POLICY, CF_POPULATION_POLICY_PARTIAL, CF_REGISTER_FLAG_NONE,
+    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL,
+    CF_INSYNC_POLICY_TRACK_ALL, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+    CF_OPERATION_TYPE_TRANSFER_DATA, CF_POPULATION_POLICY, CF_POPULATION_POLICY_MODIFIER_NONE,
+    CF_POPULATION_POLICY_PARTIAL, CF_REGISTER_FLAG_NONE,
     CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CF_CALLBACK_TYPE_NONE,
 };
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
-};
-
 use crate::fs::Vfs;
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -60,11 +56,11 @@ impl CloudDrive {
             StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
             Hydration: CF_HYDRATION_POLICY {
                 Primary: CF_HYDRATION_POLICY_PARTIAL,
-                Modifier: 0,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
             },
             Population: CF_POPULATION_POLICY {
                 Primary: CF_POPULATION_POLICY_PARTIAL,
-                Modifier: 0,
+                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
             },
             InSync: CF_INSYNC_POLICY_TRACK_ALL,
             HardLink: CF_HARDLINK_POLICY_NONE,
@@ -197,11 +193,11 @@ pub fn probe_register(dir: &Path) -> Result<(), String> {
         StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
         Hydration: CF_HYDRATION_POLICY {
             Primary: CF_HYDRATION_POLICY_PARTIAL,
-            Modifier: 0,
+            Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
         },
         Population: CF_POPULATION_POLICY {
             Primary: CF_POPULATION_POLICY_PARTIAL,
-            Modifier: 0,
+            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
         },
         InSync: CF_INSYNC_POLICY_TRACK_ALL,
         HardLink: CF_HARDLINK_POLICY_NONE,
@@ -217,12 +213,5 @@ pub fn probe_register(dir: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         let _ = CfUnregisterSyncRoot(PCWSTR(path.as_ptr()));
     }
-    let _ = HANDLE::default();
-    let _ = CloseHandle;
-    let _ = CreateFileW;
-    let _ = FILE_ATTRIBUTE_NORMAL;
-    let _ = FILE_SHARE_READ;
-    let _ = FILE_SHARE_WRITE;
-    let _ = OPEN_ALWAYS;
     Ok(())
 }

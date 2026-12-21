@@ -533,7 +533,7 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
     case "drive_enable":
       driveStatus = {
         ...driveStatus,
-        phase: driveScene === "read-only" || !funded ? "Read-only — add funds to save changes" : "Connected",
+        phase: driveScene === "read-only" || !funded ? "Read-only" : "Connected",
         cache_used: 384 * 1024 * 1024,
         needs_approval: driveScene === "macos",
       };
@@ -653,14 +653,14 @@ if (e2e && typeof window !== "undefined") {
       funded = false;
       driveStatus = {
         ...driveStatus,
-        phase: "Read-only — add funds to save changes",
+        phase: "Read-only",
         cache_used: 384 * 1024 * 1024,
         needs_approval: false,
       };
     } else {
       driveStatus = {
         ...driveStatus,
-        phase: "Connected",
+        phase: "Approval needed",
         cache_used: 128 * 1024 * 1024,
         needs_approval: true,
         open_label: "Open in Finder",

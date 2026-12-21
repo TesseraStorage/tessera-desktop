@@ -13,7 +13,7 @@ const LIMITS = [
 
 function pillClass(phase: string): string {
   if (phase === "Connected") return "drive-pill on";
-  if (phase.startsWith("Read-only")) return "drive-pill warn";
+  if (phase === "Read-only" || phase === "Approval needed") return "drive-pill warn";
   if (phase === "Connecting" || phase === "Paused") return "drive-pill wait";
   return "drive-pill";
 }
@@ -29,6 +29,7 @@ export function DriveScreen({
   const [busy, setBusy] = useState(false);
   const lowBalance = Boolean(account && !account.gate.can_upload);
   const enabled = Boolean(status && status.phase !== "Off");
+  const needsApproval = Boolean(status?.needs_approval);
 
   const refresh = useCallback(async () => {
     try {
@@ -78,7 +79,13 @@ export function DriveScreen({
   const used = status?.cache_used ?? 0;
   const limit = status?.cache_limit ?? 2 * 1024 * 1024 * 1024;
   const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
-  const phase = lowBalance && enabled ? "Read-only — add funds to save changes" : (status?.phase ?? "Off");
+  const phase = needsApproval && enabled
+    ? "Approval needed"
+    : lowBalance && enabled
+      ? "Read-only"
+      : status?.phase === "Read-only — add funds to save changes"
+        ? "Read-only"
+        : (status?.phase ?? "Off");
 
   return (
     <div className="content drive-screen">
@@ -105,24 +112,39 @@ export function DriveScreen({
           <div>
             <strong>Tessera Drive</strong>
             <p className="lede">
-              {enabled
-                ? "Your files are available in the file manager."
-                : "Turn this on to see your files beside the folders already on this computer."}
+              {needsApproval && enabled
+                ? "Waiting for this computer to approve Tessera Drive."
+                : enabled
+                  ? "Your files are available in the file manager."
+                  : "Turn this on to see your files beside the folders already on this computer."}
             </p>
           </div>
         </div>
         <div className="sync-actions">
-          <button className="btn primary" type="button" disabled={busy || !status} onClick={() => void toggle()}>
-            {enabled ? "Turn off Tessera Drive" : "Turn on Tessera Drive"}
-          </button>
-          <button
-            className="btn"
-            type="button"
-            disabled={!enabled}
-            onClick={() => void invoke("drive_open").catch((err) => onNotice(shown(err)))}
-          >
-            {status?.open_label ?? "Open in Files"}
-          </button>
+          {enabled ? (
+            <>
+              <button
+                className="btn primary"
+                type="button"
+                disabled={needsApproval}
+                onClick={() => void invoke("drive_open").catch((err) => onNotice(shown(err)))}
+              >
+                {status?.open_label ?? "Open in Files"}
+              </button>
+              <button className="btn" type="button" disabled={busy || !status} onClick={() => void toggle()}>
+                Turn off Tessera Drive
+              </button>
+            </>
+          ) : (
+            <>
+              <button className="btn primary" type="button" disabled={busy || !status} onClick={() => void toggle()}>
+                Turn on Tessera Drive
+              </button>
+              <button className="btn" type="button" disabled>
+                {status?.open_label ?? "Open in Files"}
+              </button>
+            </>
+          )}
         </div>
       </section>
       <section className="drive-card">

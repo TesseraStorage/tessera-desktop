@@ -1164,7 +1164,7 @@ kbd {
 .drive-row .lede { margin: 4px 0 0; }
 .drive-pill {
   display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 10px;
-  border: 1px solid var(--line); font-size: 13px; color: var(--muted);
+  border: 1px solid var(--line); font-size: 13px; color: var(--muted); white-space: nowrap;
 }
 .drive-pill.on { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--line)); }
 .drive-pill.warn { color: var(--warn-ink); border-color: var(--warn-line); background: var(--warn-bg); }

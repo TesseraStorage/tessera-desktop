@@ -1635,7 +1635,7 @@ fn drive_phase_label(phase: DrivePhase, paused: bool) -> String {
         DrivePhase::Connecting => "Connecting".into(),
         DrivePhase::Connected => "Connected".into(),
         DrivePhase::Paused => "Paused".into(),
-        DrivePhase::ReadOnly => "Read-only — add funds to save changes".into(),
+        DrivePhase::ReadOnly => "Read-only".into(),
     }
 }
 
