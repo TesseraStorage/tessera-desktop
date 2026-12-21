@@ -1,0 +1,16 @@
+{
+  "name": "remote edit downloads",
+  "local": {
+    "notes.txt": { "content": "original" }
+  },
+  "remote": {
+    "notes.txt": { "content": "edited remotely" }
+  },
+  "synced": {
+    "notes.txt": { "content": "original" }
+  },
+  "expect": {
+    "ops_contain": ["download notes.txt"],
+    "local": { "notes.txt": "edited remotely" }
+  }
+}

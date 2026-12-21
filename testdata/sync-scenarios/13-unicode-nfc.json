@@ -1,0 +1,13 @@
+{
+  "name": "unicode NFC and NFD names are the same file",
+  "local": {
+    "cafe\u0301.txt": { "content": "coffee" }
+  },
+  "remote": {
+    "caf\u00e9.txt": { "content": "coffee" }
+  },
+  "expect": {
+    "ops_absent": ["upload", "download", "conflict"],
+    "local_contains": ["caf"]
+  }
+}

@@ -20,15 +20,9 @@ Version history is per file. The inspector shows it for the selected file. Earli
 
 An empty folder is not a directory. `create_folder` uploads a zero-byte object at `.tessera-folders/v1/<logical path>`. `classify` marks that object `Folder` and the browser draws a folder for that path. The object itself is hidden. `cli_list_would_show` is true for it: `tessera list` prints the placeholder, because the CLI only treats `.tessera-trash` and `.tessera-versions` as internal.
 
-## Future: folder sync
+## Folder sync
 
-A Dropbox-style sync folder is planned and not implemented. There is no watcher, no sync root is created, and nothing in the interface starts one.
-
-The pieces a sync loop will need are already the normal path:
-
-- One SQLite catalog, `library.db`, with a row per object: remote path, logical path, sha256, version, and the local path when this machine has those bytes. `sync_roots` exists and stays empty.
-- The upload and download engine in `crates/tessera-model`. It records the local path and hash when a transfer finishes. A sync loop should enqueue those jobs, not copy bytes another way.
-- The same metadata envelope as the CLI, so a file uploaded by sync is a normal object.
+The Sync screen registers a folder on this computer with a name on Tessera. The planner in `crates/tessera-model/src/sync` follows the same rules as `tessera sync`: three-way comparison, keep-both conflicts, trash instead of silent delete, and the three modes two-way, backup, and pull. Roots, per-file agreement, the remote view, the event cursor, and conflict copies live in `library.db`. A native folder watcher plus a 30-second poll start a reconcile. Uploads pause when the account cannot upload; downloads continue.
 
 ## Code map
 

@@ -2,7 +2,7 @@
 //!
 //! `objects` is the catalog a future sync loop will read: remote path, sha,
 //! version, and the local path of those bytes when this machine has them.
-//! `sync_roots` is created and left empty. This build does not watch a folder.
+//! `sync_roots` stores the folders this computer keeps in sync.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -113,6 +113,7 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate_sync_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -123,7 +124,7 @@ impl Database {
         &self.path
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -408,6 +409,10 @@ impl Database {
         conn.execute_batch(
             "DELETE FROM objects;
              DELETE FROM transfer_jobs;
+             DELETE FROM sync_conflicts;
+             DELETE FROM sync_remote;
+             DELETE FROM sync_entries;
+             DELETE FROM sync_cursors;
              DELETE FROM sync_roots;
              DELETE FROM meta WHERE key != 'schema_version';",
         )?;
@@ -495,6 +500,37 @@ pub fn now_stamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+fn migrate_sync_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut cols = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(sync_roots)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for row in rows {
+            cols.push(row?);
+        }
+    }
+    let add = |name: &str, decl: &str| -> Result<(), rusqlite::Error> {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE sync_roots ADD COLUMN {decl}"), [])?;
+        }
+        Ok(())
+    };
+    add("mode", "mode TEXT NOT NULL DEFAULT 'two-way'")?;
+    add("paused", "paused INTEGER NOT NULL DEFAULT 0")?;
+    add(
+        "conflict_policy",
+        "conflict_policy TEXT NOT NULL DEFAULT 'keep-both'",
+    )?;
+    add("delete_remote", "delete_remote INTEGER NOT NULL DEFAULT 0")?;
+    add("last_sync", "last_sync TEXT")?;
+    add("adopt", "adopt TEXT")?;
+    conn.execute(
+        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+        [],
+    )?;
+    Ok(())
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -524,7 +560,55 @@ CREATE TABLE IF NOT EXISTS sync_roots (
     local_path TEXT NOT NULL UNIQUE,
     remote_prefix TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'two-way',
+    paused INTEGER NOT NULL DEFAULT 0,
+    conflict_policy TEXT NOT NULL DEFAULT 'keep-both',
+    delete_remote INTEGER NOT NULL DEFAULT 0,
+    last_sync TEXT,
+    adopt TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_entries (
+    root_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    base_sha256 TEXT,
+    object_id TEXT,
+    remote_path TEXT,
+    size INTEGER,
+    mtime TEXT,
+    deleted_local INTEGER NOT NULL DEFAULT 0,
+    deleted_remote INTEGER NOT NULL DEFAULT 0,
+    untracked INTEGER NOT NULL DEFAULT 0,
+    tombstoned_at TEXT,
+    PRIMARY KEY (root_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS sync_remote (
+    root_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    object_id TEXT,
+    sha256 TEXT,
+    size INTEGER,
+    mtime TEXT,
+    machine TEXT,
+    updated TEXT,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (root_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    root_id TEXT PRIMARY KEY,
+    after TEXT,
+    key TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    root_id TEXT NOT NULL,
+    original_path TEXT NOT NULL,
+    copy_path TEXT NOT NULL,
+    dismissed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (root_id, original_path)
 );
 
 CREATE TABLE IF NOT EXISTS transfer_jobs (

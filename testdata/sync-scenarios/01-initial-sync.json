@@ -1,0 +1,11 @@
+{
+  "name": "initial sync uploads a new local file",
+  "local": {
+    "notes.txt": { "content": "hello from local" }
+  },
+  "expect": {
+    "ops_contain": ["upload notes.txt"],
+    "remote": { "notes.txt": "hello from local" },
+    "local": { "notes.txt": "hello from local" }
+  }
+}

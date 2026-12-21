@@ -1,0 +1,1529 @@
+//! Three-way folder reconciliation matching `tessera-cli` `docs/SYNC_SPEC.md`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+
+use super::ignore::Ignore;
+use super::paths::{
+    conflict_name, is_conflict_copy, is_reserved_sync_path, nfc_path, path_key, slash_rel,
+    unsafe_path_reason,
+};
+use super::state::{EntryState, RemoteEntry, SyncState};
+use super::store::{PathInfo, SyncStore, SyncStoreError, UploadRequest};
+use super::trash::move_local_to_trash;
+use crate::metadata::hash_for_upload;
+use crate::paths::{short_hash, TRASH_PREFIX};
+
+pub const MODE_TWO_WAY: &str = "two-way";
+pub const MODE_BACKUP: &str = "backup";
+pub const MODE_PULL: &str = "pull";
+pub const POLICY_KEEP_BOTH: &str = "keep-both";
+pub const LOW_BALANCE_PAUSE: &str =
+    "Uploads paused: the account balance is too low. Downloads will continue. Top up, then sync again.";
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Upload,
+    Download,
+    DeleteLocal,
+    DeleteRemote,
+    ConflictLocal,
+    ConflictRemote,
+    TrashRemote,
+    TrashLocal,
+    Adopt,
+    Move,
+}
+
+impl OpKind {
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::DeleteLocal => "delete-local",
+            Self::DeleteRemote => "delete-remote",
+            Self::ConflictLocal => "conflict-local",
+            Self::ConflictRemote => "conflict-remote",
+            Self::TrashRemote => "trash-remote",
+            Self::TrashLocal => "trash-local",
+            Self::Adopt => "adopt",
+            Self::Move => "move",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Op {
+    pub kind: OpKind,
+    pub path: String,
+    pub extra: String,
+    #[allow(dead_code)]
+    pub size: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalFile {
+    #[allow(dead_code)]
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub size: i64,
+    pub mtime: DateTime<Utc>,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncResult {
+    pub uploaded: u32,
+    pub downloaded: u32,
+    pub deleted: u32,
+    pub moved: u32,
+    pub adopted: u32,
+    pub conflicts: u32,
+    pub skipped: u32,
+    pub uploads_paused: bool,
+    pub pause_reason: String,
+    pub errors: Vec<String>,
+    #[allow(dead_code)]
+    pub ops: Vec<Op>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    pub id: String,
+    pub local_path: PathBuf,
+    pub remote_prefix: String,
+    pub conflict_policy: String,
+    pub mode: String,
+    pub delete_remote: bool,
+}
+
+pub struct SyncEngine<'a> {
+    pub cfg: SyncConfig,
+    pub state: SyncState,
+    pub store: &'a dyn SyncStore,
+    pub ignore: Ignore,
+    pub machine: String,
+    pub now: DateTime<Utc>,
+    pub balance_blocked: bool,
+    local: HashMap<String, LocalFile>,
+    local_by_key: HashMap<String, String>,
+    uploads_paused: bool,
+    pause_reason: String,
+}
+
+impl<'a> SyncEngine<'a> {
+    pub fn new(cfg: SyncConfig, state: SyncState, store: &'a dyn SyncStore, machine: String) -> Self {
+        let ignore = Ignore::new(&cfg.local_path, &[]);
+        Self {
+            cfg,
+            state,
+            store,
+            ignore,
+            machine,
+            now: Utc::now(),
+            balance_blocked: false,
+            local: HashMap::new(),
+            local_by_key: HashMap::new(),
+            uploads_paused: false,
+            pause_reason: String::new(),
+        }
+    }
+
+    pub async fn sync_once(&mut self) -> Result<SyncResult, SyncStoreError> {
+        self.refresh_remote().await?;
+        self.scan_local().map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        self.mark_missing_local();
+        self.state.prune_tombstones(self.now);
+        let ops = self.plan();
+        if ops.is_empty() {
+            return Ok(SyncResult {
+                ops,
+                ..SyncResult::default()
+            });
+        }
+        self.apply(ops).await
+    }
+
+    pub async fn refresh_remote(&mut self) -> Result<(), SyncStoreError> {
+        if self.state.cursor.is_zero() {
+            let live = self.store.live_paths().await?;
+            let mut newest: Option<DateTime<Utc>> = None;
+            let mut newest_key = String::new();
+            for (path, info) in &live {
+                if let Some((rel, true)) = Some(self.local_path_for_remote(path)).filter(|(_, ours)| *ours)
+                {
+                    let mut info = info.clone();
+                    info.path = rel.clone();
+                    self.state.apply_remote_event(&rel, &info);
+                }
+                if let Some(updated) = info.updated {
+                    if newest.map(|n| updated > n).unwrap_or(true) {
+                        newest = Some(updated);
+                        newest_key = info.object_id.clone();
+                    }
+                }
+            }
+            self.state.cursor.after = newest;
+            self.state.cursor.key = newest_key;
+            return Ok(());
+        }
+
+        let events = self
+            .store
+            .object_events(self.state.cursor.after, &self.state.cursor.key, 100)
+            .await?;
+        let mut last_key = self.state.cursor.key.clone();
+        let mut last_at = self.state.cursor.after;
+        for ev in events {
+            last_key = ev.key.clone();
+            last_at = ev.updated_at.or(last_at);
+            let ev_path = self.path_for_object_id(&ev.key);
+            if ev.deleted {
+                if !ev_path.is_empty() {
+                    self.state.remote.insert(
+                        ev_path,
+                        RemoteEntry {
+                            deleted: true,
+                            updated: ev.updated_at,
+                            ..RemoteEntry::default()
+                        },
+                    );
+                }
+                continue;
+            }
+            let Some(info) = ev.info else { continue };
+            let (rel, ours) = self.local_path_for_remote(&info.path);
+            if !ev_path.is_empty() && (!ours || ev_path != rel) {
+                self.tombstone_remote_path(&ev_path, ev.updated_at);
+            }
+            if !ours {
+                continue;
+            }
+            let mut info = info;
+            info.path = rel.clone();
+            self.state.apply_remote_event(&rel, &info);
+        }
+        self.state.cursor.after = last_at;
+        self.state.cursor.key = last_key;
+        Ok(())
+    }
+
+    pub fn scan_local(&mut self) -> std::io::Result<()> {
+        self.local.clear();
+        self.local_by_key.clear();
+        let root = self.cfg.local_path.clone();
+        self.walk(&root, &root)?;
+        Ok(())
+    }
+
+    fn walk(&mut self, root: &Path, dir: &Path) -> std::io::Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            let rel = match path.strip_prefix(root) {
+                Ok(rel) => slash_rel(&rel.to_string_lossy()),
+                Err(_) => continue,
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                if is_reserved_sync_path(&rel) || self.ignore.ignored(&rel, true) {
+                    continue;
+                }
+                self.walk(root, &path)?;
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if is_reserved_sync_path(&rel) || self.ignore.ignored(&rel, false) {
+                continue;
+            }
+            if unsafe_path_reason(&rel).is_some() {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let mtime = system_to_utc(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            let mut hash = String::new();
+            if let Some(st) = self.entry_for(&rel) {
+                if st.size == size && same_mtime(st.mtime, Some(mtime)) && !st.base_sha256.is_empty()
+                {
+                    hash = st.base_sha256.clone();
+                }
+            }
+            if hash.is_empty() {
+                hash = match hash_for_upload(&path) {
+                    Ok(h) => h.sha256,
+                    Err(_) => continue,
+                };
+            }
+            let after = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            let after_size = i64::try_from(after.len()).unwrap_or(i64::MAX);
+            let after_mtime = system_to_utc(after.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            if after_size != size || !same_mtime(Some(mtime), Some(after_mtime)) {
+                continue;
+            }
+            let key = path_key(&rel);
+            if let Some(prev) = self.local_by_key.get(&key) {
+                if prev != &rel {
+                    continue;
+                }
+            }
+            self.local_by_key.insert(key, rel.clone());
+            self.local.insert(
+                rel.clone(),
+                LocalFile {
+                    rel_path: rel,
+                    abs_path: path,
+                    size,
+                    mtime,
+                    hash,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn entry_for(&self, rel: &str) -> Option<&EntryState> {
+        if let Some(st) = self.state.entries.get(rel) {
+            return Some(st);
+        }
+        let want = path_key(rel);
+        self.state
+            .entries
+            .iter()
+            .find(|(p, _)| path_key(p) == want)
+            .map(|(_, st)| st)
+    }
+
+    fn remote_for(&self, rel: &str) -> Option<&RemoteEntry> {
+        if let Some(re) = self.state.remote.get(rel) {
+            return Some(re);
+        }
+        let want = path_key(rel);
+        self.state
+            .remote
+            .iter()
+            .find(|(p, _)| path_key(p) == want)
+            .map(|(_, re)| re)
+    }
+
+    fn local_file_for(&self, rel: &str) -> Option<&LocalFile> {
+        if let Some(lf) = self.local.get(rel) {
+            return Some(lf);
+        }
+        self.local_by_key
+            .get(&path_key(rel))
+            .and_then(|mapped| self.local.get(mapped))
+    }
+
+    pub fn mark_missing_local(&mut self) -> usize {
+        let paths: Vec<String> = self.state.entries.keys().cloned().collect();
+        let mut marked = 0;
+        for p in paths {
+            let (base, deleted) = {
+                let st = match self.state.entries.get(&p) {
+                    Some(st) => st,
+                    None => continue,
+                };
+                (st.base_sha256.clone(), st.deleted_local)
+            };
+            if base.is_empty() || deleted {
+                continue;
+            }
+            if self.local_file_for(&p).is_some() {
+                continue;
+            }
+            if !self.state.remote.contains_key(&p)
+                && self.remote_for(&p).is_none()
+            {
+                continue;
+            }
+            if let Some(st) = self.state.entries.get_mut(&p) {
+                st.deleted_local = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    fn changed_local(&self, p: &str, lf: &LocalFile) -> bool {
+        match self.entry_for(p) {
+            None => true,
+            Some(st) if st.untracked => false,
+            Some(st) if st.base_sha256.is_empty() => true,
+            Some(st) => st.base_sha256 != lf.hash,
+        }
+    }
+
+    fn changed_remote(&self, p: &str) -> bool {
+        let Some(re) = self.remote_for(p) else {
+            return false;
+        };
+        let Some(st) = self.entry_for(p) else {
+            return !re.deleted;
+        };
+        if st.base_sha256.is_empty() {
+            return true;
+        }
+        if re.deleted {
+            return !st.deleted_remote;
+        }
+        if !st.object_id.is_empty() && st.object_id == re.object_id {
+            return false;
+        }
+        true
+    }
+
+    pub fn plan(&mut self) -> Vec<Op> {
+        let mut paths: HashSet<String> = HashSet::new();
+        let add = |p: &str, paths: &mut HashSet<String>, local_by_key: &HashMap<String, String>| {
+            if p.is_empty() {
+                return;
+            }
+            if let Some(mapped) = local_by_key.get(&path_key(p)) {
+                paths.insert(mapped.clone());
+                return;
+            }
+            paths.insert(nfc_path(p));
+        };
+        for p in self.local.keys() {
+            add(p, &mut paths, &self.local_by_key);
+        }
+        for (p, st) in &self.state.entries {
+            if st.deleted_local || !st.base_sha256.is_empty() {
+                add(p, &mut paths, &self.local_by_key);
+            }
+        }
+        for (p, re) in &self.state.remote {
+            if !re.deleted {
+                add(p, &mut paths, &self.local_by_key);
+            }
+        }
+        let mut ordered: Vec<String> = paths.into_iter().collect();
+        ordered.sort();
+
+        let mut ops = Vec::new();
+        for p in ordered {
+            if is_reserved_sync_path(&p) || p.contains(".tessera-versions/") {
+                continue;
+            }
+            if unsafe_path_reason(&p).is_some() {
+                continue;
+            }
+            self.record_conflict_if_copy(&p);
+            let has_local = self.local_file_for(&p).is_some();
+            if !has_local && self.ignore.ignored(&p, false) {
+                continue;
+            }
+            let lf = self.local_file_for(&p).cloned();
+            let st = self
+                .state
+                .entries
+                .get(&p)
+                .cloned()
+                .or_else(|| self.entry_for(&p).cloned());
+            let re = self
+                .state
+                .remote
+                .get(&p)
+                .cloned()
+                .or_else(|| self.remote_for(&p).cloned());
+            let remote_live = re.as_ref().map(|r| !r.deleted).unwrap_or(false);
+            let local_changed = lf
+                .as_ref()
+                .map(|lf| self.changed_local(&p, lf))
+                .unwrap_or(false);
+            let remote_changed = self.changed_remote(&p);
+
+            if let (Some(lf), Some(re)) = (lf.as_ref(), re.as_ref()) {
+                if remote_live && !re.sha256.is_empty() && re.sha256 == lf.hash && remote_changed {
+                    ops.push(Op {
+                        kind: OpKind::Adopt,
+                        path: p,
+                        extra: String::new(),
+                        size: lf.size,
+                    });
+                    continue;
+                }
+            }
+
+            match (has_local, remote_live) {
+                (false, false) => {
+                    if st.as_ref().map(|s| !s.base_sha256.is_empty()).unwrap_or(false) {
+                        self.state.remove_entry(&p);
+                    }
+                }
+                (true, false) => {
+                    let lf = lf.unwrap();
+                    if let Some(dest) = self.remote_dest_for_local(&p, &lf, st.as_ref()) {
+                        let moved = self.moved_object_dest(&p, st.as_ref()).as_deref() == Some(dest.as_str());
+                        let newer_than_delete = re.as_ref().map(|r| r.deleted).unwrap_or(false)
+                            && local_changed
+                            && self.strictly_newer_local(&lf, re.as_ref());
+                        if moved || !newer_than_delete {
+                            ops.push(Op {
+                                kind: OpKind::DeleteLocal,
+                                path: p,
+                                extra: dest,
+                                size: lf.size,
+                            });
+                            continue;
+                        }
+                    }
+                    if re.as_ref().map(|r| r.deleted).unwrap_or(false) {
+                        if local_changed && self.strictly_newer_local(&lf, re.as_ref()) {
+                            ops.push(Op {
+                                kind: OpKind::Upload,
+                                path: p,
+                                extra: String::new(),
+                                size: lf.size,
+                            });
+                        } else {
+                            ops.push(Op {
+                                kind: OpKind::DeleteLocal,
+                                path: p,
+                                extra: String::new(),
+                                size: lf.size,
+                            });
+                        }
+                        continue;
+                    }
+                    if self.state.adopt == "remote" {
+                        ops.push(Op {
+                            kind: OpKind::DeleteLocal,
+                            path: p,
+                            extra: String::new(),
+                            size: lf.size,
+                        });
+                        continue;
+                    }
+                    ops.push(Op {
+                        kind: OpKind::Upload,
+                        path: p,
+                        extra: String::new(),
+                        size: lf.size,
+                    });
+                }
+                (false, true) => {
+                    let re = re.unwrap();
+                    if let Some(st) = st.as_ref() {
+                        if !st.base_sha256.is_empty() {
+                            if st.deleted_local {
+                                ops.push(Op {
+                                    kind: OpKind::DeleteRemote,
+                                    path: p,
+                                    extra: String::new(),
+                                    size: re.size,
+                                });
+                            } else {
+                                ops.push(Op {
+                                    kind: OpKind::Download,
+                                    path: p,
+                                    extra: String::new(),
+                                    size: re.size,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    if st.is_none() && (remote_changed || self.state.adopt == "remote") {
+                        match self.state.adopt.as_str() {
+                            "local" => ops.push(Op {
+                                kind: OpKind::Upload,
+                                path: p.clone(),
+                                extra: String::new(),
+                                size: 0,
+                            }),
+                            "remote" => ops.push(Op {
+                                kind: OpKind::Download,
+                                path: p,
+                                extra: String::new(),
+                                size: re.size,
+                            }),
+                            _ => {
+                                let lf_hash = lf.as_ref().map(|f| f.hash.as_str()).unwrap_or("");
+                                if lf_hash.is_empty() {
+                                    ops.push(Op {
+                                        kind: OpKind::Download,
+                                        path: p,
+                                        extra: String::new(),
+                                        size: re.size,
+                                    });
+                                } else if lf
+                                    .as_ref()
+                                    .map(|f| self.newer_local(f, Some(&re)))
+                                    .unwrap_or(false)
+                                {
+                                    ops.push(Op {
+                                        kind: OpKind::Upload,
+                                        path: p,
+                                        extra: String::new(),
+                                        size: lf.as_ref().map(|f| f.size).unwrap_or(0),
+                                    });
+                                } else {
+                                    ops.push(Op {
+                                        kind: OpKind::Download,
+                                        path: p,
+                                        extra: String::new(),
+                                        size: re.size,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    ops.push(Op {
+                        kind: OpKind::Download,
+                        path: p,
+                        extra: String::new(),
+                        size: re.size,
+                    });
+                }
+                (true, true) => {
+                    let lf = lf.unwrap();
+                    let re = re.unwrap();
+                    if self.state.adopt == "remote" && st.is_none() {
+                        ops.push(Op {
+                            kind: OpKind::Download,
+                            path: p,
+                            extra: String::new(),
+                            size: re.size,
+                        });
+                        continue;
+                    }
+                    if !local_changed && !remote_changed {
+                        continue;
+                    }
+                    if local_changed && !remote_changed {
+                        ops.push(Op {
+                            kind: OpKind::Upload,
+                            path: p,
+                            extra: String::new(),
+                            size: lf.size,
+                        });
+                        continue;
+                    }
+                    if !local_changed && remote_changed {
+                        ops.push(Op {
+                            kind: OpKind::Download,
+                            path: p,
+                            extra: String::new(),
+                            size: re.size,
+                        });
+                        continue;
+                    }
+                    if lf.hash == re.sha256 {
+                        ops.push(Op {
+                            kind: OpKind::Adopt,
+                            path: p,
+                            extra: String::new(),
+                            size: lf.size,
+                        });
+                        continue;
+                    }
+                    let policy = if self.cfg.conflict_policy.is_empty() {
+                        POLICY_KEEP_BOTH
+                    } else {
+                        self.cfg.conflict_policy.as_str()
+                    };
+                    match policy {
+                        "local" => ops.push(Op {
+                            kind: OpKind::Upload,
+                            path: p,
+                            extra: String::new(),
+                            size: lf.size,
+                        }),
+                        "remote" => ops.push(Op {
+                            kind: OpKind::Download,
+                            path: p,
+                            extra: String::new(),
+                            size: re.size,
+                        }),
+                        "newest" => {
+                            if self.newer_local(&lf, Some(&re)) {
+                                ops.push(Op {
+                                    kind: OpKind::Upload,
+                                    path: p,
+                                    extra: String::new(),
+                                    size: lf.size,
+                                });
+                            } else {
+                                ops.push(Op {
+                                    kind: OpKind::Download,
+                                    path: p,
+                                    extra: String::new(),
+                                    size: re.size,
+                                });
+                            }
+                        }
+                        _ => {
+                            let device = if self.machine.is_empty() {
+                                re.machine.clone()
+                            } else {
+                                self.machine.clone()
+                            };
+                            let conflict_path =
+                                self.unique_conflict_path(&p, &conflict_name(&p, &device, self.now));
+                            self.state.note_conflict(&p, &conflict_path);
+                            ops.push(Op {
+                                kind: OpKind::ConflictLocal,
+                                path: p.clone(),
+                                extra: conflict_path,
+                                size: re.size,
+                            });
+                            ops.push(Op {
+                                kind: OpKind::Upload,
+                                path: p,
+                                extra: String::new(),
+                                size: lf.size,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let ops = self.refine_move_ops(ops);
+        self.filter_ops_for_mode(ops)
+    }
+
+    fn filter_ops_for_mode(&self, ops: Vec<Op>) -> Vec<Op> {
+        let mode = if self.cfg.mode.is_empty() {
+            MODE_TWO_WAY
+        } else {
+            self.cfg.mode.as_str()
+        };
+        if mode == MODE_TWO_WAY {
+            return ops;
+        }
+        ops.into_iter()
+            .filter(|op| match mode {
+                MODE_BACKUP => match op.kind {
+                    OpKind::Download | OpKind::ConflictLocal | OpKind::Move => false,
+                    OpKind::DeleteLocal | OpKind::TrashLocal => false,
+                    OpKind::DeleteRemote | OpKind::TrashRemote => self.cfg.delete_remote,
+                    _ => true,
+                },
+                MODE_PULL => !matches!(
+                    op.kind,
+                    OpKind::Upload | OpKind::ConflictRemote | OpKind::DeleteRemote | OpKind::TrashRemote
+                ),
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn newer_local(&self, lf: &LocalFile, re: Option<&RemoteEntry>) -> bool {
+        let Some(re) = re else { return true };
+        let Some(remote) = re.mtime else { return true };
+        lf.mtime.timestamp() >= remote.timestamp()
+    }
+
+    fn strictly_newer_local(&self, lf: &LocalFile, re: Option<&RemoteEntry>) -> bool {
+        let Some(re) = re else { return true };
+        if let Some(remote) = re.mtime {
+            return lf.mtime.timestamp() > remote.timestamp();
+        }
+        if let Some(updated) = re.updated {
+            return lf.mtime.timestamp() > updated.timestamp();
+        }
+        true
+    }
+
+    pub async fn apply(&mut self, ops: Vec<Op>) -> Result<SyncResult, SyncStoreError> {
+        let mut res = SyncResult {
+            ops: ops.clone(),
+            ..SyncResult::default()
+        };
+        self.uploads_paused = false;
+        self.pause_reason.clear();
+        if self.balance_blocked {
+            self.uploads_paused = true;
+            self.pause_reason = LOW_BALANCE_PAUSE.into();
+        }
+        for op in &ops {
+            if self.uploads_paused && is_upload_op(op.kind) {
+                res.skipped += 1;
+                continue;
+            }
+            if let Err(err) = self.apply_op(op, &mut res).await {
+                if err.is_payment_required() {
+                    self.uploads_paused = true;
+                    self.pause_reason = LOW_BALANCE_PAUSE.into();
+                    res.skipped += 1;
+                    continue;
+                }
+                res.errors.push(format!("{}: {err}", op.path));
+            }
+        }
+        res.uploads_paused = self.uploads_paused;
+        res.pause_reason = self.pause_reason.clone();
+        Ok(res)
+    }
+
+    async fn apply_op(&mut self, op: &Op, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        match op.kind {
+            OpKind::Upload => self.do_upload(&op.path, res).await,
+            OpKind::Download => self.do_download(&op.path, res).await,
+            OpKind::DeleteLocal | OpKind::TrashLocal => self.do_delete_local(&op.path, res),
+            OpKind::DeleteRemote | OpKind::TrashRemote => self.do_delete_remote(&op.path, res).await,
+            OpKind::ConflictLocal => self.do_conflict_local(&op.path, &op.extra, res).await,
+            OpKind::ConflictRemote => self.do_conflict_remote(&op.path, &op.extra, res).await,
+            OpKind::Adopt => self.do_adopt(&op.path, &op.extra, res),
+            OpKind::Move => self.do_move(&op.path, &op.extra, res),
+        }
+    }
+
+    async fn do_upload(&mut self, p: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        let lf = self
+            .local_file_for(p)
+            .cloned()
+            .ok_or_else(|| SyncStoreError::Message("local file disappeared".into()))?;
+        let info = self
+            .store
+            .upload(UploadRequest {
+                local_path: lf.abs_path.clone(),
+                rel_path: self.remote_path(p),
+                name: base_name(p).to_string(),
+                hash: lf.hash.clone(),
+                size: lf.size,
+                mtime: Some(lf.mtime),
+                root: self.cfg.id.clone(),
+            })
+            .await?;
+        let ent = self.state.entry(p);
+        ent.base_sha256 = lf.hash.clone();
+        ent.object_id = info.object_id.clone();
+        ent.remote_path = info.path.clone();
+        ent.size = lf.size;
+        ent.mtime = Some(lf.mtime);
+        ent.deleted_local = false;
+        ent.deleted_remote = false;
+        self.state.apply_remote_event(p, &info);
+        res.uploaded += 1;
+        Ok(())
+    }
+
+    fn do_adopt(&mut self, p: &str, from: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        if self.local_file_for(p).is_none() && !from.is_empty() {
+            let src = self.cfg.local_path.join(from.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst = self.cfg.local_path.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+            }
+            fs::copy(&src, &dst).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+            if let Some(src_lf) = self.local.get(from).cloned() {
+                self.local.insert(
+                    p.to_string(),
+                    LocalFile {
+                        rel_path: p.to_string(),
+                        abs_path: dst,
+                        size: src_lf.size,
+                        mtime: src_lf.mtime,
+                        hash: src_lf.hash,
+                    },
+                );
+            }
+        }
+        let lf = self
+            .local_file_for(p)
+            .cloned()
+            .ok_or_else(|| SyncStoreError::Message("local file disappeared".into()))?;
+        let re = self.state.remote.get(p).cloned();
+        let remote_path = self.remote_path(p);
+        let ent = self.state.entry(p);
+        ent.base_sha256 = lf.hash;
+        ent.size = lf.size;
+        ent.mtime = Some(lf.mtime);
+        if let Some(re) = re {
+            ent.object_id = re.object_id;
+        }
+        ent.remote_path = remote_path;
+        ent.deleted_local = false;
+        ent.deleted_remote = false;
+        res.adopted += 1;
+        Ok(())
+    }
+
+    async fn do_download(&mut self, p: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        let re = self
+            .state
+            .remote
+            .get(p)
+            .cloned()
+            .or_else(|| self.remote_for(p).cloned())
+            .ok_or_else(|| SyncStoreError::Message(format!("no remote object for {p}")))?;
+        if re.object_id.is_empty() {
+            return Err(SyncStoreError::Message(format!("no remote object for {p}")));
+        }
+        let dest = self.cfg.local_path.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(lf) = self.local_file_for(p) {
+            if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
+                let _ = move_local_to_trash(&dest, &self.cfg.local_path);
+            }
+        }
+        let info = PathInfo {
+            object_id: re.object_id.clone(),
+            path: self.remote_path(p),
+            sha256: re.sha256.clone(),
+            size: re.size,
+            mtime: re.mtime,
+            machine: re.machine.clone(),
+            updated: re.updated,
+        };
+        let n = self.store.download(&info, &dest).await?;
+        let remote_path = self.remote_path(p);
+        let ent = self.state.entry(p);
+        ent.base_sha256 = info.sha256;
+        ent.object_id = re.object_id;
+        ent.remote_path = remote_path;
+        ent.size = info.size;
+        ent.mtime = info.mtime;
+        ent.deleted_local = false;
+        ent.deleted_remote = false;
+        self.record_conflict_if_copy(p);
+        res.downloaded += 1;
+        let _ = n;
+        Ok(())
+    }
+
+    fn do_delete_local(&mut self, p: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        self.state.resolve_conflict_copy(p);
+        let abs = self.cfg.local_path.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(lf) = self.local_file_for(p).cloned() {
+            if self.edited_since_sync(p, &lf) {
+                let conflict = self.unique_conflict_path(p, &conflict_name(p, &self.machine, self.now));
+                let dest = self
+                    .cfg
+                    .local_path
+                    .join(conflict.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                }
+                fs::rename(&abs, &dest).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+            } else {
+                move_local_to_trash(&abs, &self.cfg.local_path)
+                    .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+            }
+        } else if abs.exists() {
+            move_local_to_trash(&abs, &self.cfg.local_path)
+                .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        }
+        prune_empty_dirs(&self.cfg.local_path, abs.parent().unwrap_or(&self.cfg.local_path));
+        let ent = self.state.entry(p);
+        ent.base_sha256.clear();
+        ent.object_id.clear();
+        ent.remote_path.clear();
+        ent.deleted_local = true;
+        ent.deleted_remote = true;
+        self.state.remote.insert(
+            p.to_string(),
+            RemoteEntry {
+                deleted: true,
+                updated: Some(self.now),
+                ..RemoteEntry::default()
+            },
+        );
+        res.deleted += 1;
+        Ok(())
+    }
+
+    async fn do_delete_remote(&mut self, p: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        self.state.resolve_conflict_copy(p);
+        self.trash_remote_object(p).await?;
+        let ent = self.state.entry(p);
+        ent.base_sha256.clear();
+        ent.object_id.clear();
+        ent.remote_path.clear();
+        ent.deleted_local = true;
+        ent.deleted_remote = true;
+        ent.tombstoned_at = Some(self.now);
+        self.state.remote.insert(
+            p.to_string(),
+            RemoteEntry {
+                deleted: true,
+                updated: Some(self.now),
+                ..RemoteEntry::default()
+            },
+        );
+        res.deleted += 1;
+        Ok(())
+    }
+
+    async fn trash_remote_object(&mut self, rel: &str) -> Result<(), SyncStoreError> {
+        let re = self.state.remote.get(rel).cloned();
+        let st = self.state.entries.get(rel).cloned();
+        let mut info = PathInfo {
+            object_id: String::new(),
+            path: self.remote_path(rel),
+            sha256: String::new(),
+            size: 0,
+            mtime: None,
+            machine: String::new(),
+            updated: None,
+        };
+        if let Some(re) = re.as_ref().filter(|r| !r.object_id.is_empty()) {
+            info.object_id = re.object_id.clone();
+            info.sha256 = re.sha256.clone();
+            info.size = re.size;
+            info.mtime = re.mtime;
+        } else if let Some(st) = st.as_ref().filter(|s| !s.object_id.is_empty()) {
+            info.object_id = st.object_id.clone();
+            info.sha256 = st.base_sha256.clone();
+            info.size = st.size;
+            info.mtime = st.mtime;
+        } else {
+            return Ok(());
+        }
+        if info.sha256.is_empty() {
+            info.sha256 = "unknown".into();
+        }
+        let trash_path = format!(
+            "{}/{}/{}",
+            TRASH_PREFIX,
+            short_hash(&info.sha256),
+            info.path
+        );
+        self.store.reattach(&info, &trash_path).await?;
+        Ok(())
+    }
+
+    async fn do_conflict_local(
+        &mut self,
+        p: &str,
+        conflict_path: &str,
+        res: &mut SyncResult,
+    ) -> Result<(), SyncStoreError> {
+        let re = self
+            .state
+            .remote
+            .get(p)
+            .cloned()
+            .ok_or_else(|| SyncStoreError::Message(format!("no remote object for {p}")))?;
+        let dest = self
+            .cfg
+            .local_path
+            .join(conflict_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let info = PathInfo {
+            object_id: re.object_id.clone(),
+            path: self.remote_path(conflict_path),
+            sha256: re.sha256.clone(),
+            size: re.size,
+            mtime: re.mtime,
+            machine: re.machine.clone(),
+            updated: re.updated,
+        };
+        self.store.download(&info, &dest).await?;
+        let hashed = hash_for_upload(&dest).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        let meta = fs::metadata(&dest).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        let mtime = system_to_utc(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+        let uploaded = self
+            .store
+            .upload(UploadRequest {
+                local_path: dest,
+                rel_path: self.remote_path(conflict_path),
+                name: base_name(conflict_path).to_string(),
+                hash: hashed.sha256.clone(),
+                size: hashed.size,
+                mtime: Some(mtime),
+                root: self.cfg.id.clone(),
+            })
+            .await?;
+        let ent = self.state.entry(conflict_path);
+        ent.base_sha256 = hashed.sha256;
+        ent.object_id = uploaded.object_id.clone();
+        ent.size = hashed.size;
+        ent.mtime = Some(mtime);
+        self.state.apply_remote_event(conflict_path, &uploaded);
+        self.state.note_conflict(p, conflict_path);
+        res.conflicts += 1;
+        res.downloaded += 1;
+        Ok(())
+    }
+
+    async fn do_conflict_remote(
+        &mut self,
+        p: &str,
+        conflict_path: &str,
+        res: &mut SyncResult,
+    ) -> Result<(), SyncStoreError> {
+        let lf = self
+            .local
+            .get(p)
+            .cloned()
+            .ok_or_else(|| SyncStoreError::Message("local file disappeared".into()))?;
+        let uploaded = self
+            .store
+            .upload(UploadRequest {
+                local_path: lf.abs_path.clone(),
+                rel_path: self.remote_path(conflict_path),
+                name: base_name(conflict_path).to_string(),
+                hash: lf.hash.clone(),
+                size: lf.size,
+                mtime: Some(lf.mtime),
+                root: self.cfg.id.clone(),
+            })
+            .await?;
+        let local_copy = self
+            .cfg
+            .local_path
+            .join(conflict_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = local_copy.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        fs::copy(&lf.abs_path, &local_copy).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        let ent = self.state.entry(conflict_path);
+        ent.base_sha256 = lf.hash;
+        ent.object_id = uploaded.object_id.clone();
+        ent.size = lf.size;
+        ent.mtime = Some(lf.mtime);
+        self.state.apply_remote_event(conflict_path, &uploaded);
+        self.state.note_conflict(p, conflict_path);
+        res.conflicts += 1;
+        res.uploaded += 1;
+        Ok(())
+    }
+
+    fn do_move(&mut self, src: &str, dst: &str, res: &mut SyncResult) -> Result<(), SyncStoreError> {
+        if dst.is_empty() {
+            return Err(SyncStoreError::Message(format!("move {src}: missing destination")));
+        }
+        let src_abs = self.cfg.local_path.join(src.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dst_abs = self.cfg.local_path.join(dst.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = dst_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        }
+        fs::rename(&src_abs, &dst_abs).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        prune_empty_dirs(&self.cfg.local_path, src_abs.parent().unwrap_or(&self.cfg.local_path));
+        let lf = self.local.get(src).cloned().unwrap_or(LocalFile {
+            rel_path: src.into(),
+            abs_path: src_abs,
+            size: 0,
+            mtime: self.now,
+            hash: String::new(),
+        });
+        let re = self.state.remote.get(dst).cloned();
+        let edited = self.edited_since_sync(src, &lf);
+        let src_state = self.state.entries.get(src).cloned();
+        let remote_path = self.remote_path(dst);
+        {
+            let ent = self.state.entry(dst);
+            ent.base_sha256 = if lf.hash.is_empty() {
+                re.as_ref().map(|r| r.sha256.clone()).unwrap_or_default()
+            } else {
+                lf.hash.clone()
+            };
+            ent.size = lf.size;
+            ent.mtime = Some(lf.mtime);
+            if edited {
+                if let Some(sst) = src_state.as_ref() {
+                    ent.base_sha256 = sst.base_sha256.clone();
+                    ent.size = sst.size;
+                    ent.mtime = sst.mtime;
+                }
+                ent.object_id.clear();
+                if let (Some(re), Some(sst)) = (re.as_ref(), src_state.as_ref()) {
+                    if re.sha256 == sst.base_sha256 {
+                        ent.object_id = re.object_id.clone();
+                    }
+                }
+            } else if let Some(re) = re.as_ref() {
+                ent.object_id = re.object_id.clone();
+                if let Some(mtime) = re.mtime {
+                    ent.mtime = Some(mtime);
+                    let sys = SystemTime::from(mtime);
+                    let _ = fs::File::open(&dst_abs).and_then(|f| f.set_modified(sys));
+                }
+            }
+            ent.remote_path = remote_path;
+            ent.deleted_local = false;
+            ent.deleted_remote = false;
+        }
+        self.state.resolve_conflict_copy(src);
+        let hash = lf.hash.clone();
+        let size = lf.size;
+        {
+            let st = self.state.entry(src);
+            st.base_sha256.clear();
+            st.object_id.clear();
+            st.remote_path.clear();
+            st.deleted_local = true;
+            st.deleted_remote = true;
+        }
+        self.state.remote.insert(
+            src.to_string(),
+            RemoteEntry {
+                deleted: true,
+                updated: Some(self.now),
+                sha256: hash.clone(),
+                size,
+                ..RemoteEntry::default()
+            },
+        );
+        self.local.remove(src);
+        self.local.insert(
+            dst.to_string(),
+            LocalFile {
+                rel_path: dst.to_string(),
+                abs_path: dst_abs,
+                size: lf.size,
+                mtime: lf.mtime,
+                hash,
+            },
+        );
+        self.local_by_key.remove(&path_key(src));
+        self.local_by_key.insert(path_key(dst), dst.to_string());
+        res.moved += 1;
+        Ok(())
+    }
+
+    fn remote_path(&self, rel: &str) -> String {
+        let prefix = self.cfg.remote_prefix.trim_matches('/');
+        if prefix.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{prefix}/{rel}")
+        }
+    }
+
+    pub fn local_path_for_remote(&self, remote: &str) -> (String, bool) {
+        let prefix = self.cfg.remote_prefix.trim_matches('/');
+        let remote = remote.trim_matches('/');
+        if remote == prefix {
+            return (String::new(), false);
+        }
+        let Some(rel) = remote.strip_prefix(&format!("{prefix}/")) else {
+            return (String::new(), false);
+        };
+        if rel.is_empty() || is_reserved_sync_path(rel) {
+            return (String::new(), false);
+        }
+        (nfc_path(rel), true)
+    }
+
+    fn path_for_object_id(&self, id: &str) -> String {
+        self.state
+            .remote
+            .iter()
+            .find(|(_, re)| re.object_id == id)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default()
+    }
+
+    fn unique_conflict_path(&self, _original: &str, candidate: &str) -> String {
+        let taken = |p: &str| {
+            self.state.remote.contains_key(p)
+                || self.local_file_for(p).is_some()
+                || self
+                    .cfg
+                    .local_path
+                    .join(p.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .exists()
+        };
+        if !taken(candidate) {
+            return candidate.to_string();
+        }
+        let (base, ext) = super::paths::split_ext(candidate);
+        for n in 2..10_000 {
+            let next = format!("{base} {n}{ext}");
+            if !taken(&next) {
+                return next;
+            }
+        }
+        format!("{base} {}{ext}", self.now.timestamp())
+    }
+
+    fn record_conflict_if_copy(&mut self, p: &str) {
+        if let Some(original) = is_conflict_copy(p) {
+            if self.state.remote.contains_key(&original) {
+                self.state.note_conflict(&original, p);
+            }
+        }
+    }
+
+    fn tombstone_remote_path(&mut self, p: &str, updated: Option<DateTime<Utc>>) {
+        if p.is_empty() {
+            return;
+        }
+        let old = self.state.remote.get(p).cloned();
+        self.state.remote.insert(
+            p.to_string(),
+            RemoteEntry {
+                deleted: true,
+                updated,
+                sha256: old.as_ref().map(|r| r.sha256.clone()).unwrap_or_default(),
+                size: old.as_ref().map(|r| r.size).unwrap_or(0),
+                ..RemoteEntry::default()
+            },
+        );
+    }
+
+    fn remote_dest_for_local(
+        &self,
+        p: &str,
+        lf: &LocalFile,
+        st: Option<&EntryState>,
+    ) -> Option<String> {
+        if let Some(dest) = self.moved_object_dest(p, st) {
+            return Some(dest);
+        }
+        let hash = if !lf.hash.is_empty() {
+            lf.hash.clone()
+        } else {
+            st.map(|s| s.base_sha256.clone()).unwrap_or_default()
+        };
+        if hash.is_empty() {
+            return None;
+        }
+        let mut dests: Vec<String> = self
+            .state
+            .remote
+            .iter()
+            .filter(|(rp, re)| !re.deleted && re.sha256 == hash && rp.as_str() != p)
+            .map(|(rp, _)| rp.clone())
+            .collect();
+        if dests.is_empty() {
+            return None;
+        }
+        dests.sort();
+        let base = base_name(p);
+        dests
+            .iter()
+            .find(|d| base_name(d) == base)
+            .cloned()
+            .or_else(|| dests.first().cloned())
+    }
+
+    fn moved_object_dest(&self, p: &str, st: Option<&EntryState>) -> Option<String> {
+        let st = st?;
+        if st.object_id.is_empty() {
+            return None;
+        }
+        let dest = self.path_for_object_id(&st.object_id);
+        if dest.is_empty() || dest == p {
+            return None;
+        }
+        if self
+            .state
+            .remote
+            .get(&dest)
+            .map(|re| !re.deleted)
+            .unwrap_or(false)
+        {
+            Some(dest)
+        } else {
+            None
+        }
+    }
+
+    fn edited_since_sync(&self, p: &str, lf: &LocalFile) -> bool {
+        self.state
+            .entries
+            .get(p)
+            .map(|st| !st.base_sha256.is_empty() && !lf.hash.is_empty() && lf.hash != st.base_sha256)
+            .unwrap_or(false)
+    }
+
+    fn refine_move_ops(&self, ops: Vec<Op>) -> Vec<Op> {
+        self.adopt_local_copies(self.coalesce_moves(ops))
+    }
+
+    fn coalesce_moves(&self, ops: Vec<Op>) -> Vec<Op> {
+        let mut downloads: HashMap<String, usize> = HashMap::new();
+        let mut hash_to_dest: HashMap<String, Vec<String>> = HashMap::new();
+        for (i, op) in ops.iter().enumerate() {
+            if op.kind != OpKind::Download {
+                continue;
+            }
+            downloads.insert(op.path.clone(), i);
+            if let Some(re) = self.state.remote.get(&op.path) {
+                if !re.sha256.is_empty() {
+                    hash_to_dest
+                        .entry(re.sha256.clone())
+                        .or_default()
+                        .push(op.path.clone());
+                }
+            }
+        }
+        let mut used = HashSet::new();
+        let mut moves = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if op.kind != OpKind::DeleteLocal {
+                continue;
+            }
+            let Some(lf) = self.local.get(&op.path) else {
+                continue;
+            };
+            let mut dest = op.extra.clone();
+            if dest.is_empty() && !lf.hash.is_empty() {
+                if let Some(cands) = hash_to_dest.get(&lf.hash) {
+                    for d in cands {
+                        if let Some(di) = downloads.get(d) {
+                            if !used.contains(di) {
+                                dest = d.clone();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if dest.is_empty() {
+                continue;
+            }
+            let Some(&di) = downloads.get(&dest) else {
+                continue;
+            };
+            if used.contains(&di) {
+                continue;
+            }
+            used.insert(i);
+            used.insert(di);
+            moves.push(Op {
+                kind: OpKind::Move,
+                path: op.path.clone(),
+                extra: dest.clone(),
+                size: lf.size,
+            });
+            if self.edited_since_sync(&op.path, lf) {
+                if let (Some(re), Some(st)) = (
+                    self.state.remote.get(&dest),
+                    self.state.entries.get(&op.path),
+                ) {
+                    if re.sha256 == st.base_sha256 {
+                        moves.push(Op {
+                            kind: OpKind::Upload,
+                            path: dest,
+                            extra: String::new(),
+                            size: lf.size,
+                        });
+                    }
+                }
+            }
+        }
+        if moves.is_empty() {
+            return ops;
+        }
+        let mut out: Vec<Op> = ops
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !used.contains(i))
+            .map(|(_, op)| op)
+            .collect();
+        out.extend(moves);
+        out
+    }
+
+    fn adopt_local_copies(&self, mut ops: Vec<Op>) -> Vec<Op> {
+        for op in &mut ops {
+            if op.kind != OpKind::Download {
+                continue;
+            }
+            let Some(re) = self.state.remote.get(&op.path) else {
+                continue;
+            };
+            if re.sha256.is_empty() {
+                continue;
+            }
+            let mut src = None;
+            for (lp, lf) in &self.local {
+                if lp == &op.path || lf.hash.is_empty() || lf.hash != re.sha256 {
+                    continue;
+                }
+                src = Some(lp.clone());
+                if self
+                    .state
+                    .remote
+                    .get(lp)
+                    .map(|sre| !sre.deleted)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            if let Some(src) = src {
+                op.kind = OpKind::Adopt;
+                op.extra = src;
+            }
+        }
+        ops
+    }
+}
+
+fn is_upload_op(kind: OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Upload | OpKind::ConflictRemote | OpKind::ConflictLocal
+    )
+}
+
+fn same_mtime(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.timestamp() == b.timestamp(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn system_to_utc(t: SystemTime) -> DateTime<Utc> {
+    DateTime::<Utc>::from(t)
+}
+
+fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn prune_empty_dirs(root: &Path, dir: &Path) {
+    let mut dir = dir.to_path_buf();
+    loop {
+        if dir == root || !dir.starts_with(root) {
+            return;
+        }
+        let empty = fs::read_dir(&dir)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            return;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => return,
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn describe_ops(ops: &[Op]) -> String {
+    if ops.is_empty() {
+        return "(none)".into();
+    }
+    ops.iter()
+        .map(|op| format!("{} {}", op.kind.as_str(), op.path))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

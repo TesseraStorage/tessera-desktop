@@ -1,0 +1,17 @@
+{
+  "name": "remote rename moves the local file",
+  "local": {
+    "old.txt": { "content": "same bytes" }
+  },
+  "remote": {
+    "new.txt": { "content": "same bytes" }
+  },
+  "synced": {
+    "old.txt": { "content": "same bytes" }
+  },
+  "deleted_remote": ["old.txt"],
+  "expect": {
+    "local": { "new.txt": "same bytes" },
+    "local_absent": ["old.txt"]
+  }
+}

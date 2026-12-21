@@ -70,6 +70,27 @@ export interface Settings {
   parallel: number;
   /** Absent means the details panel is shown, so older saved settings keep opening it. */
   details?: boolean;
+  keep_running?: boolean;
+  start_at_login?: boolean;
+}
+
+export interface SyncRootStatus {
+  id: string;
+  local_path: string;
+  remote_name: string;
+  mode: string;
+  paused: boolean;
+  status: string;
+  detail: string;
+  done: number;
+  total: number;
+}
+
+export interface SyncConflict {
+  root_id: string;
+  folder: string;
+  original: string;
+  copy: string;
 }
 
 export interface PlayInfo {

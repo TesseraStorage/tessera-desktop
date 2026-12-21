@@ -1,0 +1,16 @@
+{
+  "name": "local edit uploads",
+  "local": {
+    "notes.txt": { "content": "edited locally" }
+  },
+  "remote": {
+    "notes.txt": { "content": "original" }
+  },
+  "synced": {
+    "notes.txt": { "content": "original" }
+  },
+  "expect": {
+    "ops_contain": ["upload notes.txt"],
+    "remote": { "notes.txt": "edited locally" }
+  }
+}

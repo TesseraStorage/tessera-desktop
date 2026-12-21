@@ -9,17 +9,26 @@ on:
 
 jobs:
   test:
-    name: Test
+    name: Test (${{ matrix.os }})
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: System packages
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libssl-dev libdbus-1-dev xvfb
       - name: Rust tests
         run: cargo test -p tessera-model -p tessera-billing -p tessera-client && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
+      - name: Clippy
+        run: cargo clippy -p tessera-model -p tessera-billing -p tessera-client --all-targets
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -29,6 +38,7 @@ jobs:
         working-directory: ui
         run: npm ci && npm run typecheck && npm test && npm run lint
       - name: UI smoke test
+        if: runner.os == 'Linux'
         working-directory: ui
         run: npx playwright install chromium && xvfb-run -a npm run e2e
 
@@ -64,6 +74,58 @@ jobs:
           name: tessera-linux
           path: target/release/bundle/deb/*.deb
           if-no-files-found: error
+
+  macos-build:
+    name: macOS build
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Frontend dependencies
+        working-directory: ui
+        run: npm ci
+      - name: ffmpeg sidecar
+        run: python3 scripts/fetch-ffmpeg.py
+      - name: Build
+        run: ./ui/node_modules/.bin/tauri build --bundles app
+      - name: Launch smoke test
+        run: ./target/release/tessera-desktop --self-test
+
+  windows-build:
+    name: Windows build
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Frontend dependencies
+        working-directory: ui
+        run: npm ci
+      - name: ffmpeg sidecar
+        run: python3 scripts/fetch-ffmpeg.py
+      - name: Build
+        run: ./ui/node_modules/.bin/tauri build --bundles nsis
+      - name: Launch smoke test
+        shell: bash
+        run: |
+          out=$(./target/release/tessera-desktop.exe --self-test)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q tessera-ffmpeg
 
   desktop-builds:
     name: ${{ matrix.name }}

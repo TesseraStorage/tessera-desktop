@@ -1,0 +1,16 @@
+{
+  "name": "pull mode downloads remote files and never uploads",
+  "mode": "pull",
+  "local": {
+    "local-only.txt": { "content": "do not upload" }
+  },
+  "remote": {
+    "from-remote.txt": { "content": "from tessera" }
+  },
+  "expect": {
+    "ops_contain": ["download from-remote.txt"],
+    "ops_absent": ["upload local-only.txt"],
+    "local": { "from-remote.txt": "from tessera", "local-only.txt": "do not upload" },
+    "remote_absent": ["local-only.txt"]
+  }
+}

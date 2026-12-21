@@ -1,6 +1,6 @@
 import type { BulkTick } from "./bulk";
 import { visibleTransfers } from "./transfers";
-import type { Account, Entry, Job, Phase, PlayInfo, Settings, Version } from "./types";
+import type { Account, Entry, Job, Phase, PlayInfo, Settings, SyncConflict, SyncRootStatus, Version } from "./types";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -10,7 +10,14 @@ let showUploads = false;
 let showFolder = false;
 let manyCount = 0;
 let funded = false;
-let savedSettings: Settings = { theme: "light", thumbnails: "remote", parallel: 3, details: true };
+let savedSettings: Settings = { theme: "light", thumbnails: "remote", parallel: 3, details: true, keep_running: false, start_at_login: false };
+type SyncScene = "list" | "add" | "syncing" | "paused" | "conflicts" | "low-balance";
+let syncScene: SyncScene = "list";
+let syncFolders: SyncRootStatus[] = [
+  { id: "docs", local_path: "Documents", remote_name: "Documents", mode: "two-way", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
+  { id: "photos", local_path: "Photos", remote_name: "Photos", mode: "backup", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
+];
+const syncConflicts: SyncConflict[] = [];
 
 function readSavedSettings(): Settings {
   if (typeof sessionStorage === "undefined") return savedSettings;
@@ -457,6 +464,60 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       }
       return { url: "/harbor.mp4", native: true, name: "harbor.mp4", duration_s: 1 } as T;
     }
+    case "sync_status": {
+      if (syncScene === "syncing") {
+        return syncFolders.map((row, index) =>
+          index === 0
+            ? { ...row, status: "Syncing", detail: "Syncing 3 of 12", done: 3, total: 12 }
+            : row,
+        ) as T;
+      }
+      if (syncScene === "paused") {
+        return syncFolders.map((row, index) =>
+          index === 0 ? { ...row, paused: true, status: "Paused", detail: "Sync is paused for this folder." } : row,
+        ) as T;
+      }
+      if (syncScene === "low-balance") {
+        return syncFolders.map((row) => ({
+          ...row,
+          status: "Needs attention",
+          detail: "Uploads paused until you top up. Downloads still work.",
+        })) as T;
+      }
+      return syncFolders as T;
+    }
+    case "sync_conflicts":
+      return (syncScene === "conflicts"
+        ? [{ root_id: "docs", folder: "Documents", original: "notes.txt", copy: "notes (conflict this-computer 2026-12-21).txt" }]
+        : syncConflicts) as T;
+    case "sync_add": {
+      const local = String(args?.localPath ?? "Folder");
+      const remote = String(args?.remotePrefix ?? "Folder");
+      const mode = String(args?.mode ?? "two-way");
+      const name = local.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? local;
+      syncFolders = [
+        ...syncFolders,
+        { id: `folder-${syncFolders.length + 1}`, local_path: name, remote_name: remote, mode, paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
+      ];
+      return { id: "new", local_path: local, remote_prefix: remote, mode, enabled: true, paused: false } as T;
+    }
+    case "sync_remove":
+      syncFolders = syncFolders.filter((row) => row.id !== String(args?.id ?? ""));
+      return undefined as T;
+    case "sync_pause": {
+      const id = String(args?.id ?? "");
+      const paused = Boolean(args?.paused);
+      syncFolders = syncFolders.map((row) =>
+        row.id === id ? { ...row, paused, status: paused ? "Paused" : "Up to date", detail: paused ? "Sync is paused for this folder." : "Up to date" } : row,
+      );
+      return undefined as T;
+    }
+    case "sync_now":
+    case "sync_dismiss_conflict":
+    case "sync_open_folder":
+      return undefined as T;
+    case "pick_sync_folder":
+      return "/Users/you/Documents" as T;
     case "settings_get":
       return readSavedSettings() as T;
     case "ensure_thumbs":
@@ -536,6 +597,11 @@ if (e2e && typeof window !== "undefined") {
     __tesseraAppStore?: (on: boolean) => void;
     __tesseraFakeRelease?: (latest: string) => void;
     __tesseraShowDownload?: () => void;
+    __tesseraSyncScene?: (scene: SyncScene) => void;
+  };
+  hook.__tesseraSyncScene = (scene: SyncScene) => {
+    syncScene = scene;
+    if (scene === "low-balance") funded = false;
   };
   hook.__tesseraUsername = (name: string) => {
     username = name;
