@@ -93,6 +93,15 @@ export interface SyncConflict {
   copy: string;
 }
 
+export interface DriveStatus {
+  phase: string;
+  mountpoint: string;
+  cache_used: number;
+  cache_limit: number;
+  needs_approval: boolean;
+  open_label: string;
+}
+
 export interface PlayInfo {
   url: string;
   native: boolean;

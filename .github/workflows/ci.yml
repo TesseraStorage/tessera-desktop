@@ -24,17 +24,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: System packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libssl-dev libdbus-1-dev xvfb
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libssl-dev libdbus-1-dev xvfb libfuse3-dev fuse3
       - name: ffmpeg
         if: runner.os == 'macOS'
         run: brew install ffmpeg
       - name: ffmpeg
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y
+      - name: File Provider extension
+        if: runner.os == 'macOS'
+        run: bash scripts/build-file-provider.sh
       - name: Rust tests
-        run: cargo test -p tessera-model -p tessera-billing -p tessera-client && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
+        run: cargo test -p tessera-model -p tessera-billing -p tessera-client -p tessera-vfs && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
       - name: Clippy
-        run: cargo clippy -p tessera-model -p tessera-billing -p tessera-client --all-targets
+        run: cargo clippy -p tessera-model -p tessera-billing -p tessera-client -p tessera-vfs --all-targets
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -60,7 +63,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev libfuse3-dev fuse3
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -100,6 +103,8 @@ jobs:
         run: npm ci
       - name: ffmpeg sidecar
         run: python3 scripts/fetch-ffmpeg.py
+      - name: File Provider extension
+        run: bash scripts/build-file-provider.sh
       - name: Build
         run: ./ui/node_modules/.bin/tauri build --bundles app
       - name: Launch smoke test
@@ -165,7 +170,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev rpm libfuse2 file
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev rpm libfuse2 libfuse3-dev fuse3 file
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

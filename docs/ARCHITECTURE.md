@@ -20,6 +20,10 @@ Version history is per file. The inspector shows it for the selected file. Earli
 
 An empty folder is not a directory. `create_folder` uploads a zero-byte object at `.tessera-folders/v1/<logical path>`. `classify` marks that object `Folder` and the browser draws a folder for that path. The object itself is hidden. `cli_list_would_show` is true for it: `tessera list` prints the placeholder, because the CLI only treats `.tessera-trash` and `.tessera-versions` as internal.
 
+## Tessera Drive
+
+The Drive screen mounts the account as a native folder. A shared virtual filesystem in `crates/tessera-vfs` builds the directory tree from `library.db`, hides reserved `.tessera-*` objects, reads by range through a bounded disk cache, stages writes, and moves deletes to trash. Linux uses FUSE3, Windows uses the Cloud Files API, and macOS uses a File Provider extension that talks to the running app. Unsigned macOS builds still compile the extension; the window explains when Finder needs to approve it.
+
 ## Folder sync
 
 The Sync screen registers a folder on this computer with a name on Tessera. The planner in `crates/tessera-model/src/sync` follows the same rules as `tessera sync`: three-way comparison, keep-both conflicts, trash instead of silent delete, and the three modes two-way, backup, and pull. Roots, per-file agreement, the remote view, the event cursor, and conflict copies live in `library.db`. A native folder watcher plus a 30-second poll start a reconcile. Uploads pause when the account cannot upload; downloads continue.
@@ -70,6 +74,7 @@ Verify: `cargo test -p tessera-model --lib server:: range_math:: cache:: prefetc
 ### How to verify
 
 - `cargo test -p tessera-model` covers ranges, cache, prefetch cancellation, the thumbnail prefix, auth state, the balance gate, and the streaming endpoint.
+- `cargo test -p tessera-vfs` covers the mounted drive.
 - `cargo test -p tessera-billing` covers ALTCHA, the recovery-key vectors, and the agent signup request shape.
 - `npm --prefix ui test` covers byte formatting. `npm --prefix ui run e2e` is the UI smoke test.
 - A live account is created with `cargo run -p tessera-client --bin signup_account`. It prints the account id only. The phrase goes to `TESSERA_SECRET_FILE` and is not printed.

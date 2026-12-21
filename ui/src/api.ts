@@ -1,6 +1,6 @@
 import type { BulkTick } from "./bulk";
 import { visibleTransfers } from "./transfers";
-import type { Account, Entry, Job, Phase, PlayInfo, Settings, SyncConflict, SyncRootStatus, Version } from "./types";
+import type { Account, DriveStatus, Entry, Job, Phase, PlayInfo, Settings, SyncConflict, SyncRootStatus, Version } from "./types";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -18,6 +18,16 @@ let syncFolders: SyncRootStatus[] = [
   { id: "photos", local_path: "Photos", remote_name: "Photos", mode: "backup", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
 ];
 const syncConflicts: SyncConflict[] = [];
+type DriveScene = "off" | "connected" | "read-only" | "macos";
+let driveScene: DriveScene = "off";
+let driveStatus: DriveStatus = {
+  phase: "Off",
+  mountpoint: "Tessera",
+  cache_used: 0,
+  cache_limit: 2 * 1024 * 1024 * 1024,
+  needs_approval: false,
+  open_label: "Open in Files",
+};
 
 function readSavedSettings(): Settings {
   if (typeof sessionStorage === "undefined") return savedSettings;
@@ -518,6 +528,28 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       return undefined as T;
     case "pick_sync_folder":
       return "/Users/you/Documents" as T;
+    case "drive_status":
+      return driveStatus as T;
+    case "drive_enable":
+      driveStatus = {
+        ...driveStatus,
+        phase: driveScene === "read-only" || !funded ? "Read-only — add funds to save changes" : "Connected",
+        cache_used: 384 * 1024 * 1024,
+        needs_approval: driveScene === "macos",
+      };
+      return driveStatus as T;
+    case "drive_disable":
+      driveStatus = { ...driveStatus, phase: "Off", cache_used: driveStatus.cache_used, needs_approval: false };
+      return driveStatus as T;
+    case "drive_set_cache_limit":
+      driveStatus = { ...driveStatus, cache_limit: Number(args?.bytes ?? driveStatus.cache_limit) };
+      return driveStatus as T;
+    case "drive_clear_cache":
+      driveStatus = { ...driveStatus, cache_used: 0 };
+      return driveStatus as T;
+    case "drive_open":
+    case "host_os":
+      return (cmd === "host_os" ? "linux" : undefined) as T;
     case "settings_get":
       return readSavedSettings() as T;
     case "ensure_thumbs":
@@ -598,10 +630,42 @@ if (e2e && typeof window !== "undefined") {
     __tesseraFakeRelease?: (latest: string) => void;
     __tesseraShowDownload?: () => void;
     __tesseraSyncScene?: (scene: SyncScene) => void;
+    __tesseraDriveScene?: (scene: DriveScene) => void;
   };
   hook.__tesseraSyncScene = (scene: SyncScene) => {
     syncScene = scene;
     if (scene === "low-balance") funded = false;
+  };
+  hook.__tesseraDriveScene = (scene: DriveScene) => {
+    driveScene = scene;
+    if (scene === "off") {
+      driveStatus = { ...driveStatus, phase: "Off", cache_used: 0, needs_approval: false };
+    } else if (scene === "connected") {
+      funded = true;
+      driveStatus = {
+        ...driveStatus,
+        phase: "Connected",
+        cache_used: 384 * 1024 * 1024,
+        needs_approval: false,
+        open_label: "Open in Files",
+      };
+    } else if (scene === "read-only") {
+      funded = false;
+      driveStatus = {
+        ...driveStatus,
+        phase: "Read-only — add funds to save changes",
+        cache_used: 384 * 1024 * 1024,
+        needs_approval: false,
+      };
+    } else {
+      driveStatus = {
+        ...driveStatus,
+        phase: "Connected",
+        cache_used: 128 * 1024 * 1024,
+        needs_approval: true,
+        open_label: "Open in Finder",
+      };
+    }
   };
   hook.__tesseraUsername = (name: string) => {
     username = name;

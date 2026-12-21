@@ -4,6 +4,7 @@ members = [
     "crates/tessera-model",
     "crates/tessera-billing",
     "crates/tessera-client",
+    "crates/tessera-vfs",
     "src-tauri",
 ]
 
@@ -17,6 +18,7 @@ authors = ["Tessera Storage <dev@tessera.storage>"]
 tessera-model = { path = "crates/tessera-model" }
 tessera-billing = { path = "crates/tessera-billing" }
 tessera-client = { path = "crates/tessera-client" }
+tessera-vfs = { path = "crates/tessera-vfs" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
