@@ -334,9 +334,10 @@ final class DriveClient {
 
     private static func readFully(_ fd: Int32, into buffer: inout [UInt8]) -> Bool {
         var offset = 0
-        while offset < buffer.count {
+        let count = buffer.count
+        while offset < count {
             let n = buffer.withUnsafeMutableBytes { ptr in
-                Darwin.read(fd, ptr.baseAddress!.advanced(by: offset), buffer.count - offset)
+                Darwin.read(fd, ptr.baseAddress!.advanced(by: offset), count - offset)
             }
             if n <= 0 {
                 return false

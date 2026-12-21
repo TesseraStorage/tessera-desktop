@@ -198,9 +198,7 @@ fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
 }
 
 fn relative_from_callback(ctx: &CallbackCtx, info: &CF_CALLBACK_INFO) -> String {
-    let path = info
-        .NormalizedPath
-        .to_string()
+    let path = unsafe { info.NormalizedPath.to_string() }
         .unwrap_or_default()
         .replace('\\', "/");
     let mount = ctx
