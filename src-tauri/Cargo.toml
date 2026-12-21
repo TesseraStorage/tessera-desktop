@@ -32,6 +32,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tessera-billing.workspace = true
 tessera-client.workspace = true
 tessera-model.workspace = true
+tessera-vfs.workspace = true
 tessera_storage = { path = "../third_party/tessera-sdk" }
 tokio.workspace = true
 tokio-util = "0.7"

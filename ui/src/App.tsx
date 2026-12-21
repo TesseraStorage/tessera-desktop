@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FolderSync, LogOut, Settings as SettingsIcon, Trash2, UserRound, X } from "lucide-react";
+import { FolderSync, HardDrive, LogOut, Settings as SettingsIcon, Trash2, UserRound, X } from "lucide-react";
 import { account, invoke, loadSettings, sessionState } from "./api";
 import { FolderTree } from "./components/FolderTree";
 import { Lockup } from "./components/Lockup";
 import { Overlay } from "./components/Overlay";
 import { AccountScreen, mergeAccount } from "./screens/Account";
 import { AuthScreen } from "./screens/Auth";
+import { DriveScreen } from "./screens/Drive";
 import { FilesScreen } from "./screens/Files";
 import { SettingsScreen } from "./screens/Settings";
 import { SyncScreen } from "./screens/Sync";
@@ -14,7 +15,7 @@ import { shown } from "./plain";
 import type { Account, Phase, Settings } from "./types";
 import { APP_VERSION } from "./version";
 
-type View = "files" | "sync" | "trash" | "account" | "settings";
+type View = "files" | "drive" | "sync" | "trash" | "account" | "settings";
 
 export function Notice({ text, onDismiss }: { text: string; onDismiss: () => void }) {
   const [bottom, setBottom] = useState(16);
@@ -209,6 +210,7 @@ export function App() {
         <Lockup />
         <FolderTree view={view} onView={setView} />
         <div className="nav-rest">
+          <button className="nav-item" aria-current={view === "drive" ? "page" : undefined} onClick={() => setView("drive")}><HardDrive size={16} /> Drive</button>
           <button className="nav-item" aria-current={view === "sync" ? "page" : undefined} onClick={() => setView("sync")}><FolderSync size={16} /> Sync</button>
           <button className="nav-item" aria-current={view === "trash" ? "page" : undefined} onClick={() => setView("trash")}><Trash2 size={16} /> Trash</button>
           <button className="nav-item" aria-current={view === "account" ? "page" : undefined} onClick={() => setView("account")}><UserRound size={16} /> Account</button>
@@ -228,6 +230,7 @@ export function App() {
             onAccountRefresh={refreshAccount}
           />
         )}
+        {view === "drive" && <DriveScreen account={acct} onNotice={setNotice} />}
         {view === "sync" && <SyncScreen account={acct} onNotice={setNotice} />}
         {view === "trash" && <TrashScreen onNotice={setNotice} />}
         {view === "account" && !acct && <p className="lede" role="status">Loading your account…</p>}

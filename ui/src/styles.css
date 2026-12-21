@@ -1154,6 +1154,24 @@ kbd {
 .sync-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
 .sync-conflicts { margin-top: 28px; }
 .sync-conflicts h2 { font-size: 16px; margin: 0 0 6px; }
+.drive-screen { max-width: 880px; }
+.drive-card {
+  border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: var(--raised);
+  display: grid; gap: 12px; margin-bottom: 16px;
+}
+.drive-card h2 { font-size: 16px; margin: 0; }
+.drive-row { display: flex; gap: 12px; align-items: flex-start; }
+.drive-row .lede { margin: 4px 0 0; }
+.drive-pill {
+  display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 10px;
+  border: 1px solid var(--line); font-size: 13px; color: var(--muted); white-space: nowrap;
+}
+.drive-pill.on { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--line)); }
+.drive-pill.warn { color: var(--warn-ink); border-color: var(--warn-line); background: var(--warn-bg); }
+.drive-pill.wait { color: var(--ink); }
+.drive-bar { height: 8px; border-radius: 999px; background: color-mix(in srgb, var(--ink) 8%, var(--raised)); overflow: hidden; }
+.drive-bar span { display: block; height: 100%; background: var(--accent); }
+.drive-card select { max-width: 180px; height: 40px; }
 .prompt .row { margin-bottom: 12px; }
 .prompt .row input { flex: 1; }
 .page-title { max-width: 880px; }

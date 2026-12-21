@@ -29,6 +29,7 @@ use tessera_model::{
     gate_from_account, BulkProgress, Database, Engine, EngineError, ObjectKind, ObjectRecord,
     Session, StreamServer, SyncSupervisor, TransferGate,
 };
+use tessera_vfs::{CatalogStore, DrivePhase, DriveSupervisor};
 use tessera_storage::generate_recovery_phrase;
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +50,7 @@ struct Desktop {
     /// A profile read that still has this older name does not replace the save.
     name_replaced: Mutex<Option<String>>,
     sync: Arc<SyncSupervisor>,
+    drive: Arc<DriveSupervisor>,
 }
 
 #[derive(Serialize)]
@@ -205,6 +207,7 @@ impl Desktop {
         fs::create_dir_all(root.join("cache")).map_err(ui_err)?;
         let db = Arc::new(Database::open(&root.join("library.db")).map_err(ui_err)?);
         let sync = SyncSupervisor::new(Arc::clone(&db), machine_name());
+        let drive = Arc::new(DriveSupervisor::new(root.clone()));
         Ok(Self {
             root,
             db,
@@ -217,6 +220,7 @@ impl Desktop {
             display_name: Mutex::new(String::new()),
             name_replaced: Mutex::new(None),
             sync,
+            drive,
         })
     }
 
@@ -362,6 +366,12 @@ impl Desktop {
         });
         self.sync.attach_store(store.clone());
         self.sync.start();
+        let catalog = CatalogStore::new(
+            Arc::clone(&self.db),
+            store.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        self.drive.set_store(Arc::new(catalog));
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         *self.display_name.lock().unwrap_or_else(|e| e.into_inner()) = saved.display_name.clone();
@@ -374,6 +384,7 @@ impl Desktop {
     }
 
     fn logout_local(&self) {
+        let _ = self.drive.disable();
         self.sync.stop();
         self.sync.detach_store();
         if let Some(engine) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -529,6 +540,7 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
         engine.set_gate(gate.clone());
     }
     state.sync.set_gate(gate.clone());
+    state.drive.set_low_balance(!gate.can_upload);
     Ok(AccountDto {
         billing_id: value
             .get("billing_id")
@@ -1604,6 +1616,92 @@ fn sync_open_folder(app: AppHandle, state: State<Desktop>, id: String) -> Result
         .map_err(|_| "Couldn't open that folder.".to_string())
 }
 
+#[derive(Serialize)]
+struct DriveStatusDto {
+    phase: String,
+    mountpoint: String,
+    cache_used: u64,
+    cache_limit: u64,
+    needs_approval: bool,
+    open_label: String,
+}
+
+fn drive_phase_label(phase: DrivePhase, paused: bool) -> String {
+    if paused {
+        return "Paused".into();
+    }
+    match phase {
+        DrivePhase::Off => "Off".into(),
+        DrivePhase::Connecting => "Connecting".into(),
+        DrivePhase::Connected => "Connected".into(),
+        DrivePhase::Paused => "Paused".into(),
+        DrivePhase::ReadOnly => "Read-only".into(),
+    }
+}
+
+fn drive_dto(status: tessera_vfs::DriveStatus, paused: bool) -> DriveStatusDto {
+    DriveStatusDto {
+        phase: drive_phase_label(status.phase, paused),
+        mountpoint: status.mountpoint.to_string_lossy().into_owned(),
+        cache_used: status.cache_used,
+        cache_limit: status.cache_limit,
+        needs_approval: status.needs_approval,
+        open_label: status.open_label,
+    }
+}
+
+fn drive_plain(err: tessera_vfs::VfsError) -> String {
+    match err {
+        tessera_vfs::VfsError::LowBalance => {
+            "You can still open files. Saving changes waits until you add funds.".into()
+        }
+        tessera_vfs::VfsError::ReadOnly => {
+            "Tessera Drive is read-only right now.".into()
+        }
+        _ => "Couldn't update Tessera Drive. Try again.".into(),
+    }
+}
+
+#[tauri::command]
+fn drive_status(state: State<Desktop>) -> Result<DriveStatusDto, String> {
+    Ok(drive_dto(state.drive.status(), false))
+}
+
+#[tauri::command]
+fn drive_enable(state: State<Desktop>) -> Result<DriveStatusDto, String> {
+    let status = state
+        .drive
+        .enable(&machine_name())
+        .map_err(drive_plain)?;
+    Ok(drive_dto(status, false))
+}
+
+#[tauri::command]
+fn drive_disable(state: State<Desktop>) -> Result<DriveStatusDto, String> {
+    let status = state.drive.disable().map_err(drive_plain)?;
+    Ok(drive_dto(status, false))
+}
+
+#[tauri::command]
+fn drive_set_cache_limit(state: State<Desktop>, bytes: u64) -> Result<DriveStatusDto, String> {
+    state.drive.set_cache_limit(bytes);
+    Ok(drive_dto(state.drive.status(), false))
+}
+
+#[tauri::command]
+fn drive_clear_cache(state: State<Desktop>) -> Result<DriveStatusDto, String> {
+    state.drive.clear_cache().map_err(drive_plain)?;
+    Ok(drive_dto(state.drive.status(), false))
+}
+
+#[tauri::command]
+fn drive_open(app: AppHandle, state: State<Desktop>) -> Result<(), String> {
+    let path = state.drive.mountpoint();
+    app.opener()
+        .open_path(path.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| "Couldn't open Tessera Drive.".to_string())
+}
+
 #[tauri::command]
 async fn open_topup(app: AppHandle, state: State<'_, Desktop>) -> Result<(), String> {
     // https://tessera.storage/topup is the documentation page.
@@ -1956,6 +2054,12 @@ pub fn run() {
             sync_now,
             sync_dismiss_conflict,
             sync_open_folder,
+            drive_status,
+            drive_enable,
+            drive_disable,
+            drive_set_cache_limit,
+            drive_clear_cache,
+            drive_open,
             save_diagnostics,
             open_topup,
             open_dashboard,
