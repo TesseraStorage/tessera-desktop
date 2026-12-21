@@ -413,6 +413,33 @@ impl StoreError {
     }
 }
 
+/// One file in a packed upload.
+#[derive(Debug, Clone)]
+pub struct PackedFile {
+    pub job_id: String,
+    pub local: std::path::PathBuf,
+    pub meta: FileMeta,
+}
+
+/// Bytes this object occupies inside one stored block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlabSlice {
+    pub id: String,
+    pub length: u32,
+}
+
+/// How a stored object sits in blocks. Used to see which files can share space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectLayout {
+    pub object_id: String,
+    pub path: String,
+    pub size: i64,
+    pub sha256: String,
+    pub machine: String,
+    pub root: String,
+    pub slabs: Vec<SlabSlice>,
+}
+
 /// One catch-up of the file list.
 #[derive(Debug, Clone)]
 pub struct SyncBatch {
@@ -476,6 +503,61 @@ pub trait ObjectStore: Send + Sync {
     async fn delete(&self, object_id: &str) -> Result<(), StoreError>;
 
     async fn open_source(&self, object: &ObjectRecord) -> Result<Arc<dyn RangeSource>, StoreError>;
+
+    /// Upload several small files together so they share storage blocks.
+    /// The default path uploads each file on its own.
+    async fn upload_packed(
+        &self,
+        files: &[PackedFile],
+        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        pause: Arc<PauseGate>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ObjectRecord>, StoreError> {
+        let mut out = Vec::with_capacity(files.len());
+        for file in files {
+            out.push(
+                self.upload(
+                    &file.job_id,
+                    &file.local,
+                    &file.meta,
+                    Arc::clone(&progress),
+                    Arc::clone(&pause),
+                    cancel,
+                )
+                .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Layout of live objects. The default treats each object as its own block.
+    async fn list_layouts(&self) -> Result<Vec<ObjectLayout>, StoreError> {
+        let objects = self.list_objects().await?;
+        Ok(objects
+            .into_iter()
+            .map(|object| {
+                let length = object.size.max(0) as u32;
+                ObjectLayout {
+                    object_id: object.object_id.clone(),
+                    path: object.remote_path.clone(),
+                    size: object.size,
+                    sha256: object.sha256,
+                    machine: String::new(),
+                    root: String::new(),
+                    slabs: vec![SlabSlice {
+                        id: object.object_id,
+                        length,
+                    }],
+                }
+            })
+            .collect())
+    }
+
+    /// True when the replacement is stored and the recorded size matches.
+    async fn object_ready(&self, object_id: &str, expected_size: u64) -> Result<bool, StoreError> {
+        let _ = expected_size;
+        self.object_present(object_id).await
+    }
 }
 
 #[cfg(test)]

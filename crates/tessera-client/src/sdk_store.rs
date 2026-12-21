@@ -15,9 +15,11 @@ use chrono::{DateTime, Utc};
 use tessera_model::catalog::{classify, ObjectKind, ObjectRecord};
 use tessera_model::metadata::{self, FileMeta};
 use tessera_model::range_math::{self, ByteRange};
-use tessera_model::store::SyncBatch;
+use tessera_model::store::{ObjectLayout, PackedFile, SlabSlice, SyncBatch};
 use tessera_model::{ObjectStore, PauseGate, RangeSource, StoreError};
-use tessera_storage::{DownloadOptions, Object, ObjectsCursor, Sdk, UploadOptions, UploadPace};
+use tessera_storage::{
+    DownloadOptions, Object, ObjectsCursor, PackedUploadOptions, Sdk, UploadOptions, UploadPace,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -393,6 +395,209 @@ impl ObjectStore for SdkStore {
             sdk: self.sdk.clone(),
             object: remote,
         }))
+    }
+
+    async fn upload_packed(
+        &self,
+        files: &[PackedFile],
+        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        pause: Arc<PauseGate>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ObjectRecord>, StoreError> {
+        if files.len() < 2 {
+            let mut out = Vec::new();
+            for file in files {
+                out.push(
+                    self.upload(
+                        &file.job_id,
+                        &file.local,
+                        &file.meta,
+                        Arc::clone(&progress),
+                        Arc::clone(&pause),
+                        cancel,
+                    )
+                    .await?,
+                );
+            }
+            return Ok(out);
+        }
+        let session = self.upload_session().await?;
+        let last_shard = Arc::new(AtomicU64::new(mono_ms()));
+        let shard_clock = Arc::clone(&last_shard);
+        let places = Arc::clone(&self.places);
+        let generations: Vec<(String, u64)> = files
+            .iter()
+            .map(|file| (file.job_id.clone(), begin_places(&places, &file.job_id)))
+            .collect();
+        let options = PackedUploadOptions {
+            shard_uploaded: Some(Arc::new(move |progress| {
+                shard_clock.store(mono_ms(), Ordering::Relaxed);
+                for (job_id, generation) in &generations {
+                    note_place(
+                        &places,
+                        job_id,
+                        *generation,
+                        progress.latitude,
+                        progress.longitude,
+                    );
+                }
+            })),
+            ..PackedUploadOptions::default()
+        };
+        let total: u64 = files
+            .iter()
+            .map(|file| std::fs::metadata(&file.local).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let packed_session = session.clone();
+        let packed = with_stall(None, None, &pause, cancel, &last_shard, async move {
+            packed_session
+                .upload_packed(options)
+                .await
+                .map_err(upload_err)
+        })
+        .await?;
+        let mut packed = packed;
+        let mut done = 0u64;
+        for file in files {
+            pause.wait_if_paused(cancel).await;
+            if cancel.is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+            let raw = tokio::fs::File::open(&file.local)
+                .await
+                .map_err(|err| StoreError::Message(err.to_string()))?;
+            let size = std::fs::metadata(&file.local).map(|m| m.len()).unwrap_or(0);
+            let reader = GatedReader::new(
+                raw,
+                Arc::clone(&pause),
+                cancel.clone(),
+                size,
+                Arc::new({
+                    let progress = Arc::clone(&progress);
+                    move |part, _| progress(done + part, total)
+                }),
+            );
+            packed.add(reader).await.map_err(upload_err)?;
+            done = done.saturating_add(size);
+            progress(done, total);
+        }
+        let objects = packed.finalize().await.map_err(upload_err)?;
+        if objects.len() != files.len() {
+            return Err(StoreError::Message(
+                "The upload could not finish. Try again.".into(),
+            ));
+        }
+        let mut records = Vec::with_capacity(files.len());
+        for (mut object, file) in objects.into_iter().zip(files.iter()) {
+            object.metadata = metadata::encode_metadata(&file.meta)
+                .map_err(|err| StoreError::Message(err.to_string()))?;
+            match tokio::time::timeout(Duration::from_secs(360), session.pin_object(&object)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(upload_err(err)),
+                Err(_) => {
+                    return Err(StoreError::Message(
+                        "The upload stalled before it could finish. Try again.".into(),
+                    ))
+                }
+            }
+            records.push(record_from_object(&object, &file.meta.path, Utc::now()));
+        }
+        Ok(records)
+    }
+
+    async fn list_layouts(&self) -> Result<Vec<ObjectLayout>, StoreError> {
+        let mut cursor_after = None;
+        let mut cursor_id = None;
+        let mut live: HashMap<String, (ObjectLayout, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
+        loop {
+            let cursor = match (cursor_after, cursor_id) {
+                (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
+                _ => None,
+            };
+            let events = self
+                .sdk
+                .object_events(cursor, Some(100))
+                .await
+                .map_err(list_err)?;
+            if events.is_empty() {
+                break;
+            }
+            let last = events.last().unwrap();
+            if cursor_after == Some(last.updated_at) && cursor_id == Some(last.id) {
+                break;
+            }
+            cursor_after = Some(last.updated_at);
+            cursor_id = Some(last.id);
+            for event in &events {
+                let id = hash_hex(&event.id);
+                if event.deleted || event.object.is_none() {
+                    deleted
+                        .entry(id)
+                        .and_modify(|t| {
+                            if event.updated_at > *t {
+                                *t = event.updated_at;
+                            }
+                        })
+                        .or_insert(event.updated_at);
+                    continue;
+                }
+                let Some(object) = &event.object else {
+                    continue;
+                };
+                let path = match metadata::decode_metadata(&object.metadata) {
+                    Ok(meta) if !meta.path.is_empty() => meta.path,
+                    _ => continue,
+                };
+                let meta = metadata::decode_metadata(&object.metadata).ok();
+                let layout = ObjectLayout {
+                    object_id: id.clone(),
+                    path,
+                    size: meta
+                        .as_ref()
+                        .map(|m| m.size)
+                        .unwrap_or(object.size() as i64),
+                    sha256: meta.as_ref().map(|m| m.sha256.clone()).unwrap_or_default(),
+                    machine: meta.as_ref().map(|m| m.machine.clone()).unwrap_or_default(),
+                    root: meta.map(|m| m.root).unwrap_or_default(),
+                    slabs: object
+                        .slabs()
+                        .iter()
+                        .map(|slab| SlabSlice {
+                            id: hash_hex(&slab.digest()),
+                            length: slab.length,
+                        })
+                        .collect(),
+                };
+                match live.get(&id) {
+                    Some((_, prev)) if *prev > event.updated_at => {}
+                    _ => {
+                        live.insert(id, (layout, event.updated_at));
+                    }
+                }
+            }
+        }
+        let live = live
+            .into_iter()
+            .filter(|(id, (_, updated))| deleted.get(id).map(|t| *t < *updated).unwrap_or(true))
+            .map(|(_, row)| row)
+            .collect();
+        Ok(tessera_model::newest_layouts_by_path(live))
+    }
+
+    async fn object_ready(&self, object_id: &str, expected_size: u64) -> Result<bool, StoreError> {
+        match self.sdk.object(&parse_id(object_id)?).await {
+            Ok(object) => {
+                let size = object.size();
+                if expected_size == 0 {
+                    Ok(size == 0 || size == 1)
+                } else {
+                    Ok(size == expected_size)
+                }
+            }
+            Err(err) if tessera_model::store::delete_already_gone(&err.to_string()) => Ok(false),
+            Err(err) => Err(StoreError::Message(err.to_string())),
+        }
     }
 }
 

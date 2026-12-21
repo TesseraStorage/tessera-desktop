@@ -91,6 +91,7 @@ pub struct SyncSupervisor {
     running: AtomicBool,
     low_balance_failures: Mutex<u32>,
     roots: Mutex<HashMap<String, RootGuard>>,
+    hold: AtomicBool,
 }
 
 impl SyncSupervisor {
@@ -106,7 +107,13 @@ impl SyncSupervisor {
             running: AtomicBool::new(false),
             low_balance_failures: Mutex::new(0),
             roots: Mutex::new(HashMap::new()),
+            hold: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
 
     pub fn attach_store(&self, store: Arc<dyn ObjectStore>) {
@@ -396,6 +403,9 @@ impl SyncSupervisor {
         }
         if root.paused {
             self.set_status(root, "Paused", "Sync is paused for this folder.", 0, 0);
+            return;
+        }
+        if self.hold.load(Ordering::SeqCst) {
             return;
         }
         let Some(store) = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone() else {

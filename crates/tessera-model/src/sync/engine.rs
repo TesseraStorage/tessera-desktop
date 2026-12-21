@@ -832,9 +832,37 @@ impl<'a> SyncEngine<'a> {
             self.uploads_paused = true;
             self.pause_reason = LOW_BALANCE_PAUSE.into();
         }
+        let upload_paths: Vec<String> = ops
+            .iter()
+            .filter(|op| op.kind == OpKind::Upload)
+            .map(|op| op.path.clone())
+            .collect();
+        let pack_uploads = upload_paths.len() >= 2;
+        let mut packed_done = false;
         for op in &ops {
+            if pack_uploads && op.kind == OpKind::Upload && packed_done {
+                continue;
+            }
             if self.uploads_paused && is_upload_op(op.kind) {
                 res.skipped += 1;
+                continue;
+            }
+            if pack_uploads && op.kind == OpKind::Upload {
+                if packed_done {
+                    continue;
+                }
+                packed_done = true;
+                let uploaded_before = res.uploaded;
+                if let Err(err) = self.do_upload_batch(&upload_paths, &mut res).await {
+                    if err.is_payment_required() {
+                        self.uploads_paused = true;
+                        self.pause_reason = LOW_BALANCE_PAUSE.into();
+                        let finished = res.uploaded.saturating_sub(uploaded_before);
+                        res.skipped += (upload_paths.len() as u32).saturating_sub(finished);
+                        continue;
+                    }
+                    res.errors.push(err.to_string());
+                }
                 continue;
             }
             if let Err(err) = self.apply_op(op, &mut res).await {
@@ -892,6 +920,68 @@ impl<'a> SyncEngine<'a> {
         ent.deleted_remote = false;
         self.state.apply_remote_event(p, &info);
         res.uploaded += 1;
+        Ok(())
+    }
+
+    async fn do_upload_batch(
+        &mut self,
+        paths: &[String],
+        res: &mut SyncResult,
+    ) -> Result<(), SyncStoreError> {
+        let mut reqs = Vec::new();
+        let mut locals = Vec::new();
+        for path in paths {
+            let Some(lf) = self.local_file_for(path).cloned() else {
+                res.errors.push(format!("{path}: local file disappeared"));
+                continue;
+            };
+            reqs.push(UploadRequest {
+                local_path: lf.abs_path.clone(),
+                rel_path: self.remote_path(path),
+                name: base_name(path).to_string(),
+                hash: lf.hash.clone(),
+                size: lf.size,
+                mtime: Some(lf.mtime),
+                root: self.cfg.id.clone(),
+            });
+            locals.push((path.clone(), lf));
+        }
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        let outcomes = self.store.upload_batch(&reqs).await;
+        if outcomes.len() != reqs.len() {
+            return Err(SyncStoreError::Message(
+                "The upload could not finish. Try again.".into(),
+            ));
+        }
+        let mut first_error = None;
+        for ((path, lf), outcome) in locals.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(info) => {
+                    let ent = self.state.entry(&path);
+                    ent.base_sha256 = lf.hash.clone();
+                    ent.object_id = info.object_id.clone();
+                    ent.remote_path = info.path.clone();
+                    ent.size = lf.size;
+                    ent.mtime = Some(lf.mtime);
+                    ent.deleted_local = false;
+                    ent.deleted_remote = false;
+                    self.state.apply_remote_event(&path, &info);
+                    res.uploaded += 1;
+                }
+                Err(err) => {
+                    if err.is_payment_required() {
+                        return Err(err);
+                    }
+                    res.errors.push(format!("{path}: {err}"));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        let _ = first_error;
         Ok(())
     }
 
@@ -1720,5 +1810,67 @@ mod engine_tests {
         engine.refresh_remote().await.unwrap();
         assert!(engine.state.remote.get("gone.txt").map(|r| r.deleted).unwrap_or(false));
         assert!(!engine.state.remote.get("keep.txt").map(|r| r.deleted).unwrap_or(true));
+    }
+
+    #[tokio::test]
+    async fn a_vanished_file_does_not_abort_the_rest_of_a_packed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
+        std::fs::write(dir.path().join("gone.txt"), b"gone").unwrap();
+        let store = MemSyncStore::new();
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.scan_local().unwrap();
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        let result = engine
+            .apply(vec![
+                Op {
+                    kind: OpKind::Upload,
+                    path: "keep.txt".into(),
+                    extra: String::new(),
+                    size: 4,
+                },
+                Op {
+                    kind: OpKind::Upload,
+                    path: "gone.txt".into(),
+                    extra: String::new(),
+                    size: 4,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(result.uploaded, 1);
+        assert!(result.errors.iter().any(|err| err.contains("gone.txt")));
+        assert!(store.live_paths().await.unwrap().contains_key("Docs/keep.txt"));
+    }
+
+    #[tokio::test]
+    async fn payment_required_does_not_count_already_uploaded_files_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"aaaa").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"bbbb").unwrap();
+        let store = MemSyncStore::new();
+        store.set_blocked(true);
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.scan_local().unwrap();
+        let result = engine
+            .apply(vec![
+                Op {
+                    kind: OpKind::Upload,
+                    path: "a.txt".into(),
+                    extra: String::new(),
+                    size: 4,
+                },
+                Op {
+                    kind: OpKind::Upload,
+                    path: "b.txt".into(),
+                    extra: String::new(),
+                    size: 4,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(result.uploaded, 0);
+        assert_eq!(result.skipped, 2);
+        assert!(result.uploads_paused);
     }
 }

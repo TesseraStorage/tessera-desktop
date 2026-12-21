@@ -24,6 +24,20 @@ export interface Account {
   standing?: string | null;
   /** Name chosen at signup. Empty when none was picked. */
   username?: string;
+  balance_usd?: string;
+}
+
+export interface OptimizePreview {
+  nothing_to_do: boolean;
+  message: string;
+  stored_now: number;
+  stored_after: number;
+  saved_bytes: number;
+  cost_usd: number;
+  monthly_usd: number;
+  payback: string;
+  can_confirm: boolean;
+  funds_message?: string | null;
 }
 
 export interface Place {

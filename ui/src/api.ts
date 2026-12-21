@@ -21,6 +21,54 @@ let syncFolders: SyncRootStatus[] = [
 const syncConflicts: SyncConflict[] = [];
 type DriveScene = "off" | "connected" | "read-only" | "macos";
 let driveScene: DriveScene = "off";
+type OptimizeScene = "ready" | "already" | "low" | "done";
+let optimizeScene: OptimizeScene = "ready";
+let storedAfterOptimize = false;
+
+function optimizePreview() {
+  if (optimizeScene === "already" || optimizeScene === "done") {
+    return {
+      nothing_to_do: true,
+      message: optimizeScene === "done"
+        ? "Storage is optimized. Your files now use less space."
+        : "Your storage is already optimized.",
+      stored_now: storedAfterOptimize ? 41_943_040 : 209_715_200,
+      stored_after: storedAfterOptimize ? 41_943_040 : 209_715_200,
+      saved_bytes: 0,
+      cost_usd: 0,
+      monthly_usd: 0,
+      payback: "",
+      can_confirm: false,
+      funds_message: null,
+    };
+  }
+  if (optimizeScene === "low") {
+    return {
+      nothing_to_do: false,
+      message: "",
+      stored_now: 209_715_200,
+      stored_after: 41_943_040,
+      saved_bytes: 167_772_160,
+      cost_usd: 0.00042,
+      monthly_usd: 0.00039,
+      payback: "Pays for itself in about 2 months.",
+      can_confirm: false,
+      funds_message: "Add funds before optimizing storage.",
+    };
+  }
+  return {
+    nothing_to_do: false,
+    message: "",
+    stored_now: 209_715_200,
+    stored_after: 41_943_040,
+    saved_bytes: 167_772_160,
+    cost_usd: 0.00042,
+    monthly_usd: 0.00039,
+      payback: "Pays for itself in about 2 months.",
+    can_confirm: true,
+    funds_message: null,
+  };
+}
 let driveStatus: DriveStatus = {
   phase: "Off",
   mountpoint: "Tessera",
@@ -236,13 +284,14 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
             summary: "",
             uploads_line: "Uploads: allowed now, no top-up needed",
           },
-          stored_bytes: 125_829_120,
-          raw_bytes: 84_000_000,
-          network_bytes: 377_487_360,
+          stored_bytes: storedAfterOptimize ? 41_943_040 : 209_715_200,
+          raw_bytes: 25_165_824,
+          network_bytes: storedAfterOptimize ? 125_829_120 : 629_145_600,
           storage_daily_usd: "0.0042",
           days_left: 12497,
           standing: "Account in good standing. Balance $99.16. As a reminder, Tessera recommends keeping at least 30 to 60 days of usage. Storage is charged continuously.",
           username,
+          balance_usd: "99.16",
         } as T;
       }
       return {
@@ -256,14 +305,15 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
           summary: "Technical validation: upload used; your one download is still available. Balance stays $0.00. Top up to upload again.",
           uploads_line: "Uploads are paused until you top up.",
         },
-        stored_bytes: 125_829_120,
-        raw_bytes: 84_000_000,
-        network_bytes: 377_487_360,
+        stored_bytes: 209_715_200,
+        raw_bytes: 25_165_824,
+        network_bytes: 629_145_600,
         storage_daily_usd: "0.0042",
         days_left: 18.2,
         standing: "Account in good standing. Balance $0.00. As a reminder, Tessera recommends keeping at least 30 to 60 days of usage. Storage is charged continuously.",
-        username,
-      } as T;
+          username,
+          balance_usd: "0.00",
+        } as T;
     case "browse": {
       const prefix = String(args?.prefix ?? "");
       if (manyCount > 0) {
@@ -595,6 +645,27 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
         },
         ...removed.map((entry) => ({ ...entry, object_id: trashId(entry) })),
       ] as T;
+    case "optimize_preview":
+      return optimizePreview() as T;
+    case "optimize_run":
+      if (optimizeScene === "low") throw new Error("Add funds before optimizing storage.");
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      optimizeScene = "done";
+      storedAfterOptimize = true;
+      return {
+        nothing_to_do: true,
+        message: "Storage is optimized. Your files now use less space.",
+        stored_now: 41_943_040,
+        stored_after: 41_943_040,
+        saved_bytes: 167_772_160,
+        cost_usd: 0.00042,
+        monthly_usd: 0.00039,
+        payback: "Pays for itself in about 2 months.",
+        can_confirm: false,
+        funds_message: null,
+      } as T;
+    case "optimize_cancel":
+      return undefined as T;
     case "open_topup":
     case "open_dashboard":
     case "open_release":
@@ -623,6 +694,7 @@ if (e2e && typeof window !== "undefined") {
     __tesseraShowFolder?: () => void;
     __tesseraMany?: (count: number) => void;
     __tesseraFunded?: () => void;
+    __tesseraOptimizeScene?: (scene: OptimizeScene) => void;
     __tesseraArmFinish?: () => void;
     __tesseraMarkFinished?: () => void;
     __tesseraResetFinish?: () => void;
@@ -706,6 +778,12 @@ if (e2e && typeof window !== "undefined") {
   };
   hook.__tesseraFunded = (on?: boolean) => {
     funded = on !== false;
+  };
+  hook.__tesseraOptimizeScene = (scene: OptimizeScene) => {
+    optimizeScene = scene;
+    storedAfterOptimize = scene === "done";
+    if (scene === "low") funded = false;
+    else funded = true;
   };
 }
 

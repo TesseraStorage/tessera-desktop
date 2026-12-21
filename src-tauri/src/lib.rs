@@ -4,7 +4,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,9 @@ struct Desktop {
     name_replaced: Mutex<Option<String>>,
     sync: Arc<SyncSupervisor>,
     drive: Arc<DriveSupervisor>,
+    optimize_running: Mutex<bool>,
+    optimize_cancel: Mutex<Option<CancellationToken>>,
+    session_epoch: AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -90,6 +95,8 @@ struct AccountDto {
     standing: Option<String>,
     /// Name chosen at signup, when one was picked. Empty means show the account id.
     username: String,
+    /// Exact balance text used for cost checks. The window still shows `balance_display`.
+    balance_usd: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -221,7 +228,35 @@ impl Desktop {
             name_replaced: Mutex::new(None),
             sync,
             drive,
+            optimize_running: Mutex::new(false),
+            optimize_cancel: Mutex::new(None),
+            session_epoch: AtomicU64::new(0),
         })
+    }
+
+    fn stop_optimize(&self) {
+        if let Some(cancel) = self
+            .optimize_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            cancel.cancel();
+        }
+        for _ in 0..200 {
+            if !*self
+                .optimize_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Ok(engine) = self.engine() {
+            engine.set_hold_uploads(false);
+        }
+        self.sync.set_hold(false);
     }
 
     async fn ensure_stream(&self) -> Result<(), String> {
@@ -385,6 +420,8 @@ impl Desktop {
     }
 
     fn logout_local(&self) {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.stop_optimize();
         let _ = self.drive.disable();
         self.drive.wipe_local_dirs();
         self.drive.clear_store();
@@ -418,6 +455,7 @@ impl Desktop {
     }
 
     fn shutdown_background(&self) {
+        self.stop_optimize();
         let _ = self.drive.disable();
         self.sync.stop();
     }
@@ -579,7 +617,251 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
             .filter(|sentence| !sentence.trim().is_empty())
             .map(str::to_string),
         username: username_for(&value, profile.as_ref(), &state),
+        balance_usd: value
+            .get("balance_usd")
+            .map(|item| match item {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default(),
     })
+}
+
+#[derive(Serialize)]
+struct OptimizePreviewDto {
+    nothing_to_do: bool,
+    message: String,
+    stored_now: u64,
+    stored_after: u64,
+    saved_bytes: u64,
+    cost_usd: f64,
+    monthly_usd: f64,
+    payback: String,
+    can_confirm: bool,
+    funds_message: Option<String>,
+}
+
+#[tauri::command]
+async fn optimize_preview(state: State<'_, Desktop>) -> Result<OptimizePreviewDto, String> {
+    state.restore_if_needed().await?;
+    let store = desktop_store(&state).ok_or_else(|| "Sign in to optimize storage.".to_string())?;
+    let layouts = store.list_layouts().await.map_err(|_| {
+        "Couldn't check your stored files. Try again.".to_string()
+    })?;
+    let plan = tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
+    let billing = state
+        .billing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let account = billing.account().await.map_err(ui_err)?;
+    let stored_now = json_u64(&account, "stored_bytes").unwrap_or(plan.stored_bytes_now);
+    let stored_after = stored_now.saturating_sub(plan.saved_bytes);
+    let balance = account
+        .get("balance_usd")
+        .and_then(|item| match item {
+            serde_json::Value::String(text) => text.parse::<f64>().ok(),
+            serde_json::Value::Number(number) => number.as_f64(),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let gate = gate_from_account(&account);
+    let funded = plan.nothing_to_do
+        || tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload);
+    Ok(OptimizePreviewDto {
+        nothing_to_do: plan.nothing_to_do,
+        message: if plan.nothing_to_do {
+            "Your storage is already optimized.".into()
+        } else {
+            String::new()
+        },
+        stored_now,
+        stored_after: if plan.nothing_to_do { stored_now } else { stored_after },
+        saved_bytes: plan.saved_bytes,
+        cost_usd: plan.cost_one_off_usd,
+        monthly_usd: plan.savings_per_month_usd,
+        payback: tessera_model::payback_phrase(plan.payback_months),
+        can_confirm: !plan.nothing_to_do && funded,
+        funds_message: if !plan.nothing_to_do && !funded {
+            Some("Add funds before optimizing storage.".into())
+        } else {
+            None
+        },
+    })
+}
+
+#[tauri::command]
+async fn optimize_run(state: State<'_, Desktop>) -> Result<OptimizePreviewDto, String> {
+    {
+        let mut running = state
+            .optimize_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *running {
+            return Err("Storage is already being optimized.".into());
+        }
+        *running = true;
+    }
+    let cancel = CancellationToken::new();
+    *state
+        .optimize_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    if let Ok(engine) = state.engine() {
+        engine.set_hold_uploads(true);
+    }
+    state.sync.set_hold(true);
+    let result = optimize_run_inner(&state, &cancel).await;
+    if let Ok(engine) = state.engine() {
+        engine.set_hold_uploads(false);
+    }
+    state.sync.set_hold(false);
+    *state
+        .optimize_running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = false;
+    *state
+        .optimize_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    result
+}
+
+async fn optimize_run_inner(
+    state: &Desktop,
+    cancel: &CancellationToken,
+) -> Result<OptimizePreviewDto, String> {
+    let store = desktop_store(state).ok_or_else(|| "Sign in to optimize storage.".to_string())?;
+    let layouts = store.list_layouts().await.map_err(|_| {
+        "Couldn't check your stored files. Try again.".to_string()
+    })?;
+    let plan = tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
+    if plan.nothing_to_do {
+        return Ok(OptimizePreviewDto {
+            nothing_to_do: true,
+            message: "Your storage is already optimized.".into(),
+            stored_now: plan.stored_bytes_now,
+            stored_after: plan.stored_bytes_after,
+            saved_bytes: 0,
+            cost_usd: 0.0,
+            monthly_usd: 0.0,
+            payback: String::new(),
+            can_confirm: false,
+            funds_message: None,
+        });
+    }
+    let billing = state
+        .billing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let account = billing.account().await.map_err(ui_err)?;
+    let balance = account
+        .get("balance_usd")
+        .and_then(|item| match item {
+            serde_json::Value::String(text) => text.parse::<f64>().ok(),
+            serde_json::Value::Number(number) => number.as_f64(),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let gate = gate_from_account(&account);
+    if !tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload) {
+        return Err("Add funds before optimizing storage.".into());
+    }
+    let epoch = state.session_epoch.load(Ordering::SeqCst);
+    let account_id = signed_in_account(state);
+    let catalog = state.db.objects().map_err(ui_err)?;
+    let outcome = tessera_model::apply_optimize_plan(
+        store.as_ref(),
+        &catalog,
+        &plan,
+        Arc::new(|_, _| {}),
+        cancel,
+    )
+    .await;
+    let same_session = state.session_epoch.load(Ordering::SeqCst) == epoch
+        && signed_in_account(state) == account_id
+        && !account_id.is_empty();
+    if same_session {
+        for (old, mut new) in outcome.replaced.iter().cloned() {
+            new.local_path = old.local_path.clone();
+            new.local_sha256 = old.local_sha256.clone();
+            new.local_size = old.local_size;
+            new.local_mtime = old.local_mtime.clone();
+            new.kind = old.kind;
+            new.logical_path = old.logical_path.clone();
+            state.db.upsert_object(new.clone()).map_err(ui_err)?;
+            if old.object_id != new.object_id {
+                state.db.delete_object_row(&old.object_id).map_err(ui_err)?;
+            }
+            if let Ok(roots) = state.db.list_sync_roots() {
+                for root in roots {
+                    if let Ok(mut sync_state) = state.db.load_sync_state(&root.id) {
+                        let mut changed = false;
+                        for entry in sync_state.entries.values_mut() {
+                            if entry.object_id == old.object_id {
+                                entry.object_id = new.object_id.clone();
+                                changed = true;
+                            }
+                        }
+                        for remote in sync_state.remote.values_mut() {
+                            if remote.object_id == old.object_id {
+                                remote.object_id = new.object_id.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = state.db.save_sync_state(&sync_state);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(engine) = state.engine() {
+            let _ = engine.refresh().await;
+        }
+    }
+    if let Some(err) = outcome.stopped {
+        let partial = !outcome.replaced.is_empty();
+        if cancel.is_cancelled() || matches!(err, tessera_model::StoreError::Cancelled) {
+            return Err(if partial {
+                "Some files were optimized before this stopped.".into()
+            } else {
+                "Optimize storage was cancelled. Your files were left as they are.".into()
+            });
+        }
+        return Err(if partial {
+            "Some files were optimized before this stopped.".into()
+        } else {
+            "Couldn't optimize storage. Your files were left as they are.".into()
+        });
+    }
+    Ok(OptimizePreviewDto {
+        nothing_to_do: true,
+        message: "Storage is optimized. Your files now use less space.".into(),
+        stored_now: plan.stored_bytes_after,
+        stored_after: plan.stored_bytes_after,
+        saved_bytes: plan.saved_bytes,
+        cost_usd: plan.cost_one_off_usd,
+        monthly_usd: plan.savings_per_month_usd,
+        payback: tessera_model::payback_phrase(plan.payback_months),
+        can_confirm: false,
+        funds_message: None,
+    })
+}
+
+#[tauri::command]
+fn optimize_cancel(state: State<'_, Desktop>) -> Result<(), String> {
+    if let Some(cancel) = state
+        .optimize_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        cancel.cancel();
+    }
+    Ok(())
 }
 
 fn json_text(value: &serde_json::Value, key: &str) -> String {
@@ -969,6 +1251,8 @@ async fn upload_paths(
 ) -> Result<(), String> {
     let engine = state.engine()?;
     let settings = state.read_settings();
+    let mut queued = Vec::new();
+    let mut thumbs = Vec::new();
     for path in paths {
         let path = PathBuf::from(&path);
         if !path.is_absolute() || !path.exists() {
@@ -981,16 +1265,18 @@ async fn upload_paths(
                 .unwrap_or("folder");
             for file in tessera_model::walk::walk_files(&path).map_err(ui_err)? {
                 let remote = join_remote(&prefix, &format!("{folder}/{}", file.rel));
-                engine.enqueue_upload(&file.abs, &remote).map_err(ui_err)?;
-                let _ = save_thumb(&state, &file.abs, &settings).await;
+                queued.push((file.abs.clone(), remote));
+                thumbs.push(file.abs);
             }
         } else {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-            engine
-                .enqueue_upload(&path, &join_remote(&prefix, name))
-                .map_err(ui_err)?;
-            let _ = save_thumb(&state, &path, &settings).await;
+            queued.push((path.clone(), join_remote(&prefix, name)));
+            thumbs.push(path);
         }
+    }
+    engine.enqueue_uploads(&queued).map_err(ui_err)?;
+    for local in thumbs {
+        let _ = save_thumb(&state, &local, &settings).await;
     }
     Ok(())
 }
@@ -2086,7 +2372,10 @@ pub fn run() {
             open_dashboard,
             app_info,
             check_update,
-            open_release
+            open_release,
+            optimize_preview,
+            optimize_run,
+            optimize_cancel
         ])
         .build(tauri::generate_context!())
         .expect("error while running Tessera")

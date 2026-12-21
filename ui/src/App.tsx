@@ -4,7 +4,7 @@ import { account, invoke, loadSettings, sessionState } from "./api";
 import { FolderTree } from "./components/FolderTree";
 import { Lockup } from "./components/Lockup";
 import { Overlay } from "./components/Overlay";
-import { AccountScreen, mergeAccount } from "./screens/Account";
+import { AccountScreen, mergeAccount, type OptimizeUi } from "./screens/Account";
 import { AuthScreen } from "./screens/Auth";
 import { DriveScreen } from "./screens/Drive";
 import { FilesScreen } from "./screens/Files";
@@ -71,6 +71,14 @@ export function App() {
   const nameSave = useRef(0);
   const signedInNow = useRef("");
   const accountBilling = useRef("");
+  const [optimize, setOptimize] = useState<OptimizeUi>({
+    preview: null,
+    checking: false,
+    running: false,
+    error: null,
+    doneMessage: null,
+  });
+  const onOptimize = useCallback((next: OptimizeUi) => setOptimize(next), []);
 
   const refreshAccount = useCallback(async () => {
     const started = nameSave.current;
@@ -248,6 +256,8 @@ export function App() {
                 current && current.billing_id === billingId ? { ...current, username: name } : current,
               );
             }}
+            optimize={optimize}
+            onOptimize={onOptimize}
           />
         )}
         {view === "settings" && (

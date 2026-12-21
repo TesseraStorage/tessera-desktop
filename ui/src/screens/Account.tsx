@@ -1,9 +1,11 @@
-import { useEffect, useReducer, useRef } from "react";
-import { Info, Pencil } from "lucide-react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
+import { Info, Loader2, Pencil } from "lucide-react";
 import { invoke } from "../api";
 import { ExplainRow } from "../components/Explain";
+import { Overlay } from "../components/Overlay";
 import { formatBytes, formatDaysLeft, formatDaysLeftNote, formatUsd } from "../format";
-import type { Account } from "../types";
+import { costLine, monthlyLine, savedLine, spaceLine } from "../optimizeCopy";
+import type { Account, OptimizePreview } from "../types";
 import { reduceUsernameEdit, usernameEdit, usernameSaveError } from "../username";
 import { accountStatus, plainGateBanner } from "../words";
 
@@ -140,6 +142,14 @@ function UsernameField({
   );
 }
 
+export type OptimizeUi = {
+  preview: OptimizePreview | null;
+  checking: boolean;
+  running: boolean;
+  error: string | null;
+  doneMessage: string | null;
+};
+
 export function AccountScreen({
   account,
   version,
@@ -147,6 +157,8 @@ export function AccountScreen({
   onRefresh,
   onCheckUpdates,
   onUsername,
+  optimize,
+  onOptimize,
 }: {
   account: Account;
   version: string;
@@ -154,10 +166,58 @@ export function AccountScreen({
   onRefresh: () => void;
   onCheckUpdates: () => void;
   onUsername: (name: string, billingId: string) => void;
+  optimize: OptimizeUi;
+  onOptimize: (next: OptimizeUi) => void;
 }) {
   const daily = formatUsd(account.storage_daily_usd);
   const broke = !balanceAboveZero(account.balance_display);
   const banner = plainGateBanner(account.gate.summary, account.gate.can_upload, account.gate.can_download);
+  const { preview, checking, running, error: optimizeError, doneMessage } = optimize;
+
+  async function openOptimize() {
+    if (checking || running) return;
+    onOptimize({ ...optimize, error: null, doneMessage: null, checking: true });
+    try {
+      const next = await invoke<OptimizePreview>("optimize_preview");
+      onOptimize({ preview: next, checking: false, running: false, error: null, doneMessage: null });
+    } catch {
+      onOptimize({
+        preview: null,
+        checking: false,
+        running: false,
+        error: "Couldn't check your stored files. Try again.",
+        doneMessage: null,
+      });
+    }
+  }
+
+  async function confirmOptimize() {
+    if (!preview?.can_confirm || running) return;
+    onOptimize({ ...optimize, running: true, error: null });
+    try {
+      const next = await invoke<OptimizePreview>("optimize_run");
+      onOptimize({
+        preview: null,
+        checking: false,
+        running: false,
+        error: null,
+        doneMessage: next.message || "Storage is optimized. Your files now use less space.",
+      });
+      onRefresh();
+    } catch (err) {
+      const text = typeof err === "string" ? err : "Couldn't optimize storage. Your files were left as they are.";
+      onOptimize({ ...optimize, preview, running: false, error: text });
+    }
+  }
+
+  const closeOptimize = useCallback(() => {
+    if (running) {
+      void invoke("optimize_cancel");
+      return;
+    }
+    onOptimize({ ...optimize, preview: null });
+  }, [running, optimize, onOptimize]);
+
   return (
     <div className="content account">
       <h1>Account</h1>
@@ -205,6 +265,13 @@ export function AccountScreen({
           {bytes(account.network_bytes)}
         </ExplainRow>
       </dl>
+      <div className="actions">
+        <button className="btn" onClick={() => void openOptimize()} disabled={checking || running}>
+          {checking ? <><Loader2 size={14} className="spin" /> Checking storage…</> : "Optimize storage"}
+        </button>
+      </div>
+      {doneMessage && <p className="note" role="status">{doneMessage}</p>}
+      {optimizeError && !preview && <p className="error" role="status">{optimizeError}</p>}
       <h2>Details</h2>
       <dl>
         <dt>{account.username ? "Username" : "Account ID"}</dt>
@@ -242,6 +309,49 @@ export function AccountScreen({
       </div>
       {version && <p className="legal">Version {version}</p>}
       <p className="legal">Top up opens your account page in the browser, where you can add funds.</p>
+      {preview && (
+        <Overlay labelledBy="optimize-storage-title" onClose={closeOptimize}>
+          <div className="prompt">
+            <h2 id="optimize-storage-title">Optimize storage</h2>
+            {preview.nothing_to_do ? (
+              <p className="lede">{preview.message || "Your storage is already optimized."}</p>
+            ) : (
+              <>
+                <p className="lede">Small files can share space so Stored goes down.</p>
+                <dl className="optimize-summary">
+                  <dt>Stored</dt>
+                  <dd>{spaceLine(preview)}</dd>
+                  <dt>Space saved</dt>
+                  <dd>{savedLine(preview)}</dd>
+                  <dt>One-off transfer cost</dt>
+                  <dd>{costLine(preview)}</dd>
+                  <dt>Monthly storage savings</dt>
+                  <dd>{monthlyLine(preview)}</dd>
+                  <dt>Payback</dt>
+                  <dd>{preview.payback}</dd>
+                </dl>
+                {preview.funds_message && <p className="error" role="status">{preview.funds_message}</p>}
+                {optimizeError && <p className="error" role="status">{optimizeError}</p>}
+                {running && (
+                  <p className="lede" role="status">
+                    <Loader2 size={14} className="spin" /> Optimizing storage…
+                  </p>
+                )}
+              </>
+            )}
+            <div className="actions">
+              {!preview.nothing_to_do && (
+                <button className="btn primary" disabled={!preview.can_confirm || running} onClick={() => void confirmOptimize()}>
+                  Optimize storage
+                </button>
+              )}
+              <button className="btn" onClick={closeOptimize}>
+                {preview.nothing_to_do ? "Close" : running ? "Stop" : "Cancel"}
+              </button>
+            </div>
+          </div>
+        </Overlay>
+      )}
     </div>
   );
 }
