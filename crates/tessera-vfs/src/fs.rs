@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -82,6 +83,7 @@ struct Node {
     staging: Option<PathBuf>,
     size: i64,
     mtime: SystemTime,
+    write_gen: u64,
 }
 
 struct Pending {
@@ -106,6 +108,8 @@ pub struct Vfs {
     inner: Mutex<Inner>,
     queue_inflight: AtomicU64,
     stop: AtomicBool,
+    path_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    flush_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Vfs {
@@ -117,6 +121,11 @@ impl Vfs {
             opts.block_size = DEFAULT_BLOCK_SIZE;
         }
         fs::create_dir_all(&opts.staging_dir).map_err(|e| VfsError::Message(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&opts.staging_dir, fs::Permissions::from_mode(0o700));
+        }
         let cache = DiskCache::open(&opts.cache_dir, opts.cache_size, opts.block_size)
             .map_err(|e| VfsError::Message(e.to_string()))?;
         let fs = Arc::new(Self {
@@ -133,9 +142,109 @@ impl Vfs {
             opts: Mutex::new(opts),
             queue_inflight: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            path_locks: Mutex::new(HashMap::new()),
+            flush_thread: Mutex::new(None),
         });
         fs.reload()?;
+        fs.recover_staging()?;
+        fs.start_flush_worker();
         Ok(fs)
+    }
+
+    fn start_flush_worker(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("tessera-drive-flush".into())
+            .spawn(move || {
+                while !this.stop.load(Ordering::SeqCst) {
+                    let _ = this.flush_due();
+                    thread::sleep(Duration::from_millis(300));
+                }
+            })
+            .ok();
+        *self.flush_thread.lock() = handle;
+    }
+
+    fn lock_path(&self, p: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.path_locks.lock();
+        locks
+            .entry(p.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn recover_staging(&self) -> Result<()> {
+        let staging_dir = self.opts.lock().staging_dir.clone();
+        let Ok(entries) = fs::read_dir(&staging_dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".path") || name.starts_with("up-") {
+                continue;
+            }
+            let sidecar = staging_dir.join(format!("{name}.path"));
+            let Ok(rel) = fs::read_to_string(&sidecar) else {
+                continue;
+            };
+            let rel = rel.trim().to_string();
+            if rel.is_empty() || is_junk(&rel) {
+                continue;
+            }
+            let meta = fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .unwrap_or_else(SystemTime::now);
+            let mut inner = self.inner.lock();
+            if let Some(node) = inner.nodes.get_mut(&rel) {
+                node.staging = Some(path.clone());
+                node.size = size;
+                node.mtime = mtime;
+                node.write_gen = node.write_gen.saturating_add(1);
+                let base_id = node.obj.id.clone();
+                let base_sha = node.obj.sha256.clone();
+                inner.pending.insert(
+                    rel,
+                    Pending {
+                        base_id,
+                        base_sha,
+                        due: SystemTime::now(),
+                    },
+                );
+            } else {
+                ensure_parents_locked(&mut inner, &rel);
+                inner.nodes.insert(
+                    rel.clone(),
+                    Node {
+                        path: rel.clone(),
+                        obj: VfsObject {
+                            id: String::new(),
+                            path: rel.clone(),
+                            sha256: String::new(),
+                            size,
+                            mtime,
+                        },
+                        staging: Some(path),
+                        size,
+                        mtime,
+                        write_gen: 1,
+                    },
+                );
+                inner.pending.insert(
+                    rel,
+                    Pending {
+                        base_id: String::new(),
+                        base_sha: String::new(),
+                        due: SystemTime::now(),
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn store(&self) -> &Arc<dyn VfsStore> {
@@ -331,10 +440,13 @@ impl Vfs {
             ensure_parents_locked(&mut inner, &p);
         }
         let remote = folder_placeholder(&p);
-        self.store
-            .upload(&remote, &[], SystemTime::now())
-            .map(|_| ())
-            .map_err(|e| self.note_write_err(e))
+        match self.store.upload(&remote, &[], SystemTime::now()) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.inner.lock().dirs.remove(&p);
+                Err(self.note_write_err(err))
+            }
+        }
     }
 
     pub fn remove(&self, p: &str) -> Result<()> {
@@ -350,28 +462,42 @@ impl Vfs {
         if is_reserved(&p) {
             return Err(VfsError::NotFound);
         }
-        let mut inner = self.inner.lock();
-        if let Some(n) = inner.nodes.remove(&p) {
+        let node = {
+            let inner = self.inner.lock();
+            inner.nodes.get(&p).cloned()
+        };
+        if let Some(n) = node {
+            if !n.obj.id.is_empty() {
+                if let Err(err) = self.store.trash(&n.obj) {
+                    return Err(self.note_write_err(err));
+                }
+                self.cache.invalidate(&n.obj.id);
+            }
+            let mut inner = self.inner.lock();
+            inner.nodes.remove(&p);
             inner.pending.remove(&p);
             drop(inner);
             if let Some(staging) = n.staging {
-                let _ = fs::remove_file(staging);
-            }
-            if !n.obj.id.is_empty() {
-                self.store
-                    .trash(&n.obj)
-                    .map_err(|e| self.note_write_err(e))?;
-                self.cache.invalidate(&n.obj.id);
+                let _ = fs::remove_file(&staging);
+                let _ = fs::remove_file(staging.with_extension("path"));
             }
             return Ok(());
         }
-        if inner.dirs.contains(&p) {
-            if dir_has_children_locked(&inner, &p) {
-                return Err(VfsError::NotEmpty);
+        let is_dir = {
+            let inner = self.inner.lock();
+            if inner.dirs.contains(&p) {
+                if dir_has_children_locked(&inner, &p) {
+                    return Err(VfsError::NotEmpty);
+                }
+                true
+            } else {
+                false
             }
-            inner.dirs.remove(&p);
-            drop(inner);
-            return self.trash_placeholder(&p);
+        };
+        if is_dir {
+            self.trash_placeholder(&p)?;
+            self.inner.lock().dirs.remove(&p);
+            return Ok(());
         }
         Err(VfsError::NotFound)
     }
@@ -416,12 +542,36 @@ impl Vfs {
                             .map_err(|e| self.note_write_err(e))?;
                     }
                     inner = self.inner.lock();
-                    inner.nodes.remove(&newp);
+                    if let Some(overwritten) = inner.nodes.remove(&newp) {
+                        inner.pending.remove(&newp);
+                        if let Some(staging) = overwritten.staging {
+                            let _ = fs::remove_file(&staging);
+                            let _ = fs::remove_file(staging.with_extension("path"));
+                        }
+                    }
                 }
             }
             let mut node = inner.nodes.remove(&oldp).ok_or(VfsError::NotFound)?;
             node.path = newp.clone();
+            if let Some(staging) = node.staging.clone() {
+                let dest_staging = self.staging_path(&newp);
+                let _ = fs::rename(&staging, &dest_staging);
+                let old_side = staging.with_file_name(format!(
+                    "{}.path",
+                    staging.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                ));
+                let new_side = dest_staging.with_file_name(format!(
+                    "{}.path",
+                    dest_staging.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                ));
+                let _ = fs::remove_file(old_side);
+                let _ = fs::write(&new_side, newp.as_bytes());
+                node.staging = Some(dest_staging);
+            }
             let obj = node.obj.clone();
+            if let Some(pending) = inner.pending.remove(&oldp) {
+                inner.pending.insert(newp.clone(), pending);
+            }
             inner.nodes.insert(newp.clone(), node);
             ensure_parents_locked(&mut inner, &newp);
             drop(inner);
@@ -495,11 +645,18 @@ impl Vfs {
             .map_err(|e| VfsError::Message(e.to_string()))?;
         file.set_len(size)
             .map_err(|e| VfsError::Message(e.to_string()))?;
-        let mut inner = self.inner.lock();
-        if let Some(n) = inner.nodes.get_mut(&p) {
-            n.size = size as i64;
-            n.mtime = SystemTime::now();
-        }
+        let (base_id, base_sha) = {
+            let mut inner = self.inner.lock();
+            if let Some(n) = inner.nodes.get_mut(&p) {
+                n.size = size as i64;
+                n.mtime = SystemTime::now();
+                n.write_gen = n.write_gen.saturating_add(1);
+                (n.obj.id.clone(), n.obj.sha256.clone())
+            } else {
+                return Err(VfsError::NotFound);
+            }
+        };
+        self.schedule_flush(&p, base_id, base_sha);
         Ok(())
     }
 
@@ -533,6 +690,11 @@ impl Vfs {
         }
         let staging = self.staging_path(p);
         self.materialize(p, &staging, trunc)?;
+        let sidecar = staging.with_file_name(format!(
+            "{}.path",
+            staging.file_name().and_then(|n| n.to_str()).unwrap_or("")
+        ));
+        let _ = fs::write(sidecar, p.as_bytes());
         if let Some(n) = self.inner.lock().nodes.get_mut(p) {
             n.staging = Some(staging);
         }
@@ -643,6 +805,7 @@ impl Vfs {
                         staging: None,
                         size: 0,
                         mtime: SystemTime::now(),
+                        write_gen: 0,
                     },
                 );
                 ensure_parents_locked(&mut inner, &p);
@@ -842,7 +1005,9 @@ impl Vfs {
     }
 
     fn flush_path_inner(&self, p: &str) -> Result<()> {
-        let (staging, mut base_id, mut base_sha) = {
+        let path_lock = self.lock_path(p);
+        let _guard = path_lock.lock();
+        let (staging, mut base_id, mut base_sha, write_gen) = {
             let mut inner = self.inner.lock();
             let Some(n) = inner.nodes.get(p) else {
                 inner.pending.remove(p);
@@ -860,27 +1025,52 @@ impl Vfs {
                     base_sha = pending.base_sha.clone();
                 }
             }
-            (staging, base_id, base_sha)
+            (staging, base_id, base_sha, n.write_gen)
         };
         let _ = (&mut base_id, &mut base_sha);
         let data = fs::read(&staging).map_err(|e| VfsError::Message(e.to_string()))?;
         let sum = hash_bytes(&data);
         if !base_sha.is_empty() && sum == base_sha {
             let mut inner = self.inner.lock();
+            let advanced = inner
+                .nodes
+                .get(p)
+                .map(|n| n.write_gen != write_gen)
+                .unwrap_or(false);
+            if advanced {
+                if let Some(pending) = inner.pending.get_mut(p) {
+                    pending.due = SystemTime::now();
+                } else {
+                    inner.pending.insert(
+                        p.to_string(),
+                        Pending {
+                            base_id: base_id.clone(),
+                            base_sha: base_sha.clone(),
+                            due: SystemTime::now(),
+                        },
+                    );
+                }
+                return Ok(());
+            }
             if let Some(n) = inner.nodes.get_mut(p) {
                 n.staging = None;
                 n.size = data.len() as i64;
             }
             inner.pending.remove(p);
+            drop(inner);
             let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(sidecar_for(&staging));
             return Ok(());
         }
         let mut dest = p.to_string();
-        if !base_id.is_empty() {
-            if let Ok(live) = self.lookup_remote(p) {
-                if live.id != base_id && live.sha256 != sum {
-                    dest = self.unique_conflict(p);
-                }
+        let live_before = if !base_id.is_empty() {
+            self.lookup_remote(p).ok()
+        } else {
+            None
+        };
+        if let Some(live) = live_before.as_ref() {
+            if live.id != base_id && live.sha256 != sum {
+                dest = self.unique_conflict(p);
             }
         }
         let timeout = self.opts.lock().upload_timeout;
@@ -900,9 +1090,38 @@ impl Vfs {
                 }
             }
         };
+        let live_after = if dest != p {
+            self.lookup_remote(p).ok()
+        } else {
+            None
+        };
         {
             let mut inner = self.inner.lock();
+            let advanced = inner
+                .nodes
+                .get(p)
+                .map(|n| n.write_gen != write_gen)
+                .unwrap_or(false);
             if dest == p {
+                if advanced {
+                    if let Some(n) = inner.nodes.get_mut(p) {
+                        n.obj = obj;
+                    }
+                    let (next_id, next_sha) = inner
+                        .nodes
+                        .get(p)
+                        .map(|n| (n.obj.id.clone(), n.obj.sha256.clone()))
+                        .unwrap_or_default();
+                    inner.pending.insert(
+                        p.to_string(),
+                        Pending {
+                            base_id: next_id,
+                            base_sha: next_sha,
+                            due: SystemTime::now(),
+                        },
+                    );
+                    return Ok(());
+                }
                 inner.nodes.insert(
                     p.to_string(),
                     Node {
@@ -911,6 +1130,7 @@ impl Vfs {
                         mtime: obj.mtime,
                         obj,
                         staging: None,
+                        write_gen,
                     },
                 );
             } else {
@@ -922,10 +1142,11 @@ impl Vfs {
                         mtime: obj.mtime,
                         obj,
                         staging: None,
+                        write_gen: 0,
                     },
                 );
                 ensure_parents_locked(&mut inner, &dest);
-                if let Ok(live) = self.lookup_remote(p) {
+                if let Some(live) = live_after {
                     inner.nodes.insert(
                         p.to_string(),
                         Node {
@@ -934,6 +1155,7 @@ impl Vfs {
                             mtime: live.mtime,
                             obj: live,
                             staging: None,
+                            write_gen: 0,
                         },
                     );
                 }
@@ -941,6 +1163,7 @@ impl Vfs {
             inner.pending.remove(p);
         }
         let _ = fs::remove_file(&staging);
+        let _ = fs::remove_file(sidecar_for(&staging));
         if !base_id.is_empty() {
             self.cache.invalidate(&base_id);
         }
@@ -951,6 +1174,9 @@ impl Vfs {
     /// the upload finishes, so unmount does not drop a save.
     pub fn close(&self) -> Result<()> {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.flush_thread.lock().take() {
+            let _ = handle.join();
+        }
         {
             let mut inner = self.inner.lock();
             if inner.closed {
@@ -1005,9 +1231,17 @@ fn ingest_locked(inner: &mut Inner, obj: VfsObject) {
             mtime: obj.mtime,
             staging: None,
             obj,
+            write_gen: 0,
         },
     );
     ensure_parents_locked(inner, &path);
+}
+
+fn sidecar_for(staging: &Path) -> PathBuf {
+    staging.with_file_name(format!(
+        "{}.path",
+        staging.file_name().and_then(|n| n.to_str()).unwrap_or("")
+    ))
 }
 
 fn ensure_parents_locked(inner: &mut Inner, p: &str) {
@@ -1179,6 +1413,7 @@ impl Handle {
         if let Some(n) = self.fs.inner.lock().nodes.get_mut(&self.path) {
             n.size = size;
             n.mtime = SystemTime::now();
+            n.write_gen = n.write_gen.saturating_add(1);
         }
         Ok(())
     }

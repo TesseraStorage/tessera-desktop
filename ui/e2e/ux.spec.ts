@@ -277,14 +277,14 @@ test("selecting a file does not move the grid, and menus stay visible", async ({
   });
   await page.getByRole("button", { name: "Refresh" }).click();
   const note = page.locator(".note");
-  await expect(note).toContainText("good standing");
+    await expect(note).toContainText("good shape");
   await expect(page.locator(".banner")).toHaveCount(0);
   await expect(page.locator("dd").filter({ hasText: /^Allowed$/ }).first()).toBeVisible();
   await page.screenshot({ path: `${shots}/account-good-dark.png` });
   await page.getByRole("button", { name: "Settings" }).click();
   await pick(page, "Appearance", "light");
   await page.getByRole("button", { name: "Account" }).click();
-  await expect(page.locator(".note")).toContainText("good standing");
+  await expect(page.locator(".note")).toContainText("good shape");
   await page.screenshot({ path: `${shots}/account-good-light.png` });
 });
 

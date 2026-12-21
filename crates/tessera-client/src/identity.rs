@@ -68,7 +68,7 @@ async fn signup_inner(
         Err(err) if err.is_identity_not_found() => {}
         Ok(_) => {
             return Err(ClientError::Message(
-                "this account already has a storage identity; sign in with the recovery phrase"
+                "This account is already set up. Sign in with the recovery phrase."
                     .into(),
             ))
         }
@@ -121,7 +121,7 @@ async fn login_inner(
     let material = billing.recovery_credential().await?;
     if material.app_id.is_empty() {
         return Err(ClientError::Message(
-            "recovery response did not include an app id".into(),
+            "Couldn't finish signing in. Try again.".into(),
         ));
     }
     let expected = if material.public_key.is_empty() {
@@ -299,7 +299,7 @@ fn check_phrase(phrase: &str) -> Result<(), ClientError> {
     let words = tessera_billing::normalize_phrase(phrase);
     if words.split(' ').count() != 12 {
         return Err(ClientError::Message(
-            "a recovery phrase has 12 words".into(),
+            "A recovery phrase has 12 words. Check how many you typed.".into(),
         ));
     }
     validate_recovery_phrase(&words).map_err(|err| ClientError::Message(err.to_string()))
@@ -312,9 +312,9 @@ fn random_app_id() -> String {
 }
 
 fn parse_hash(hex_str: &str) -> Result<Hash256, ClientError> {
-    let bytes = hex::decode(hex_str.trim()).map_err(|err| ClientError::Message(err.to_string()))?;
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| ClientError::Message("Couldn't finish signing in. Try again.".into()))?;
     if bytes.len() != 32 {
-        return Err(ClientError::Message("invalid app id".into()));
+        return Err(ClientError::Message("Couldn't finish signing in. Try again.".into()));
     }
     let mut array = [0u8; 32];
     array.copy_from_slice(&bytes);

@@ -9,16 +9,19 @@ use std::sync::Arc;
 
 use windows::core::PCWSTR;
 use windows::Win32::Storage::CloudFilters::{
-    CfConnectSyncRoot, CfDisconnectSyncRoot, CfExecute, CfRegisterSyncRoot, CfUnregisterSyncRoot,
-    CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA,
-    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_HARDLINK_POLICY_NONE,
-    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL,
-    CF_INSYNC_POLICY_TRACK_ALL, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_TYPE_TRANSFER_DATA, CF_POPULATION_POLICY, CF_POPULATION_POLICY_MODIFIER_NONE,
-    CF_POPULATION_POLICY_PARTIAL, CF_REGISTER_FLAG_NONE,
-    CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CF_CALLBACK_TYPE_NONE,
+    CfConnectSyncRoot, CfCreatePlaceholders, CfDisconnectSyncRoot, CfExecute, CfRegisterSyncRoot,
+    CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+    CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_CREATE_FLAG_NONE,
+    CF_FS_METADATA, CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE,
+    CF_HYDRATION_POLICY_PARTIAL, CF_INSYNC_POLICY_TRACK_ALL, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_TYPE_TRANSFER_DATA, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+    CF_PLACEHOLDER_CREATE_INFO, CF_POPULATION_POLICY, CF_POPULATION_POLICY_MODIFIER_NONE,
+    CF_POPULATION_POLICY_PARTIAL, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
 };
-use crate::fs::Vfs;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+
+use crate::fs::{OpenFlags, Vfs};
 
 fn wide(path: &Path) -> Vec<u16> {
     OsStr::new(path)
@@ -34,11 +37,20 @@ fn wide_str(s: &str) -> Vec<u16> {
         .collect()
 }
 
+struct CallbackCtx {
+    vfs: Arc<Vfs>,
+    mountpoint: PathBuf,
+}
+
 pub struct CloudDrive {
     mountpoint: PathBuf,
     key: CF_CONNECTION_KEY,
+    ctx: *const CallbackCtx,
     vfs: Arc<Vfs>,
 }
+
+unsafe impl Send for CloudDrive {}
+unsafe impl Sync for CloudDrive {}
 
 impl CloudDrive {
     pub fn register(vfs: Arc<Vfs>, mountpoint: &Path) -> Result<Self, String> {
@@ -82,15 +94,23 @@ impl CloudDrive {
                 Callback: Some(fetch_data),
             },
             CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+                Callback: Some(file_closed),
+            },
+            CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
                 Callback: None,
             },
         ];
+        let ctx = Box::into_raw(Box::new(CallbackCtx {
+            vfs: Arc::clone(&vfs),
+            mountpoint: mountpoint.to_path_buf(),
+        }));
         let key = unsafe {
             CfConnectSyncRoot(
                 PCWSTR(path.as_ptr()),
                 callbacks.as_ptr(),
-                Some(Arc::into_raw(Arc::clone(&vfs)) as *const _),
+                Some(ctx as *const _),
                 CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
             )
             .map_err(|e| e.to_string())?
@@ -98,6 +118,7 @@ impl CloudDrive {
         Ok(Self {
             mountpoint: mountpoint.to_path_buf(),
             key,
+            ctx,
             vfs,
         })
     }
@@ -111,6 +132,9 @@ impl CloudDrive {
         unsafe {
             let _ = CfDisconnectSyncRoot(self.key);
             let _ = CfUnregisterSyncRoot(PCWSTR(path.as_ptr()));
+            if !self.ctx.is_null() {
+                drop(Box::from_raw(self.ctx as *mut CallbackCtx));
+            }
         }
         let _ = self.vfs.status();
     }
@@ -119,22 +143,77 @@ impl CloudDrive {
 fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
     fn walk(vfs: &Vfs, mountpoint: &Path, rel: &str) -> Result<(), String> {
         let entries = vfs.readdir(rel).map_err(|e| e.to_string())?;
-        for entry in entries {
-            let dest = if rel.is_empty() {
-                mountpoint.join(&entry.name)
-            } else {
-                mountpoint.join(rel).join(&entry.name)
+        let base = if rel.is_empty() {
+            mountpoint.to_path_buf()
+        } else {
+            mountpoint.join(rel.replace('/', "\\"))
+        };
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut identities: Vec<Vec<u8>> = Vec::new();
+        let mut infos: Vec<CF_PLACEHOLDER_CREATE_INFO> = Vec::new();
+        for entry in &entries {
+            names.push(wide_str(&entry.name));
+            identities.push(entry.path.as_bytes().to_vec());
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            let mut info = CF_PLACEHOLDER_CREATE_INFO::default();
+            info.RelativeFileName = PCWSTR(names[i].as_ptr());
+            info.FsMetadata = CF_FS_METADATA {
+                BasicInfo: windows::Win32::Storage::FileSystem::FILE_BASIC_INFO {
+                    FileAttributes: if entry.dir {
+                        FILE_ATTRIBUTE_DIRECTORY.0
+                    } else {
+                        FILE_ATTRIBUTE_NORMAL.0
+                    },
+                    ..Default::default()
+                },
+                FileSize: if entry.dir { 0 } else { entry.size.max(0) },
             };
+            info.FileIdentity = identities[i].as_ptr() as *const _;
+            info.FileIdentityLength = identities[i].len() as u32;
+            info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+            infos.push(info);
+        }
+        if !infos.is_empty() {
+            let dir_wide = wide(&base);
+            unsafe {
+                CfCreatePlaceholders(
+                    PCWSTR(dir_wide.as_ptr()),
+                    &mut infos,
+                    CF_CREATE_FLAG_NONE,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        for entry in entries {
             if entry.dir {
-                std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
                 walk(vfs, mountpoint, &entry.path)?;
-            } else if !dest.exists() {
-                std::fs::write(&dest, []).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     }
     walk(vfs, mountpoint, "")
+}
+
+fn relative_from_callback(ctx: &CallbackCtx, info: &CF_CALLBACK_INFO) -> String {
+    let path = unsafe { info.NormalizedPath.to_string() }
+        .unwrap_or_default()
+        .replace('\\', "/");
+    let mount = ctx
+        .mountpoint
+        .to_string_lossy()
+        .replace('\\', "/");
+    let trimmed = path
+        .strip_prefix(&mount)
+        .or_else(|| {
+            path.to_lowercase()
+                .strip_prefix(&mount.to_lowercase())
+                .map(|_| &path[mount.len().min(path.len())..])
+        })
+        .unwrap_or(path.as_str());
+    trimmed.trim_start_matches('/').to_string()
 }
 
 unsafe extern "system" fn fetch_data(
@@ -145,22 +224,22 @@ unsafe extern "system" fn fetch_data(
         return;
     }
     let info = &*info;
-    let vfs = if info.CallbackContext.is_null() {
+    let params = &*params;
+    let ctx = if info.CallbackContext.is_null() {
         return;
     } else {
-        &*(info.CallbackContext as *const Vfs)
+        &*(info.CallbackContext as *const CallbackCtx)
     };
-    let path = info
-        .NormalizedPath
-        .to_string()
-        .unwrap_or_default()
-        .replace('\\', "/");
-    let rel = path
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let data = vfs.read_file(&rel).unwrap_or_default();
+    let rel = relative_from_callback(ctx, info);
+    let offset = params.Anonymous.FetchData.RequiredFileOffset.max(0) as u64;
+    let length = params.Anonymous.FetchData.RequiredLength.max(0) as u64;
+    let mut handle = match ctx.vfs.open_handle(&rel, OpenFlags::read_only()) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    let mut data = vec![0u8; length.max(1) as usize];
+    let n = handle.read_at(&mut data, offset).unwrap_or(0);
+    data.truncate(n);
     let op_info = CF_OPERATION_INFO {
         StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
         Type: CF_OPERATION_TYPE_TRANSFER_DATA,
@@ -171,9 +250,35 @@ unsafe extern "system" fn fetch_data(
     let mut op = CF_OPERATION_PARAMETERS::default();
     op.ParamSize = std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32;
     op.Anonymous.TransferData.Buffer = data.as_ptr() as *const _;
-    op.Anonymous.TransferData.Offset = 0;
+    op.Anonymous.TransferData.Offset = offset as i64;
     op.Anonymous.TransferData.Length = data.len() as i64;
     let _ = CfExecute(&op_info, &mut op);
+}
+
+unsafe extern "system" fn file_closed(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    if info.is_null() {
+        return;
+    }
+    let info = &*info;
+    let ctx = if info.CallbackContext.is_null() {
+        return;
+    } else {
+        &*(info.CallbackContext as *const CallbackCtx)
+    };
+    let rel = relative_from_callback(ctx, info);
+    if rel.is_empty() {
+        return;
+    }
+    let local = ctx.mountpoint.join(rel.replace('/', "\\"));
+    if local.is_dir() {
+        return;
+    }
+    if let Ok(data) = std::fs::read(&local) {
+        let _ = ctx.vfs.write_file(&rel, &data);
+    }
 }
 
 /// Compile-and-register probe used by tests. Failure is reported as a string

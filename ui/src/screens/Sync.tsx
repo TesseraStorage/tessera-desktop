@@ -16,6 +16,11 @@ function modeLabel(mode: string): string {
   return MODES.find((item) => item.value === mode)?.label ?? "Two-way sync";
 }
 
+function folderName(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
 function statusLine(row: SyncRootStatus): string {
   if (row.paused || row.status === "Paused") return "Paused";
   if (row.status === "Syncing" && row.total > 0) return `Syncing ${row.done} of ${row.total}`;
@@ -34,9 +39,12 @@ export function SyncScreen({
   const [rows, setRows] = useState<SyncRootStatus[]>([]);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [adding, setAdding] = useState(false);
+  const [stopping, setStopping] = useState<SyncRootStatus | null>(null);
   const [localPath, setLocalPath] = useState("");
   const [remoteName, setRemoteName] = useState("");
   const [mode, setMode] = useState("two-way");
+  const [ready, setReady] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const lowBalance = Boolean(account && !account.gate.can_upload);
 
   const refresh = useCallback(async () => {
@@ -49,6 +57,8 @@ export function SyncScreen({
       setConflicts(nextConflicts ?? []);
     } catch (err) {
       onNotice(shown(err));
+    } finally {
+      setReady(true);
     }
   }, [onNotice]);
 
@@ -85,6 +95,27 @@ export function SyncScreen({
     }
   }
 
+  async function run(id: string, work: () => Promise<unknown>) {
+    setBusyId(id);
+    try {
+      await work();
+      await refresh();
+    } catch (err) {
+      onNotice(shown(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  if (!ready) {
+    return (
+      <div className="content sync-screen">
+        <h1>Sync</h1>
+        <p className="lede" role="status">Loading synced folders…</p>
+      </div>
+    );
+  }
+
   return (
     <div className="content sync-screen">
       <div className="sync-head">
@@ -99,19 +130,30 @@ export function SyncScreen({
       {lowBalance && (
         <div className="banner" role="status">
           <p>Uploads paused until you top up. Downloads still work.</p>
+          <button className="btn" type="button" onClick={() => void invoke("open_dashboard").catch((err) => onNotice(shown(err)))}>
+            Top up
+          </button>
         </div>
       )}
       {rows.length === 0 ? (
         <div className="sync-empty">
           <FolderSync size={28} />
           <p>No folders are being kept in sync yet.</p>
+          <button className="btn primary" type="button" onClick={() => setAdding(true)}>
+            Add a folder
+          </button>
         </div>
       ) : (
         <ul className="sync-list">
           {rows.map((row) => (
             <li key={row.id} className="sync-card">
-              <div>
-                <strong>{row.local_path}</strong>
+              <div className="sync-copy">
+                <strong>{folderName(row.local_path)}</strong>
+                {row.local_path !== folderName(row.local_path) && (
+                  <p className="lede sync-path" title={row.local_path}>
+                    {row.local_path}
+                  </p>
+                )}
                 <p className="lede">
                   {modeLabel(row.mode)} with {row.remote_name}
                 </p>
@@ -124,8 +166,9 @@ export function SyncScreen({
                 <button
                   className="btn"
                   type="button"
+                  disabled={busyId === row.id}
                   onClick={() =>
-                    void invoke("sync_pause", { id: row.id, paused: !row.paused }).then(refresh)
+                    void run(row.id, () => invoke("sync_pause", { id: row.id, paused: !row.paused }))
                   }
                 >
                   {row.paused ? <Play size={14} /> : <Pause size={14} />}
@@ -134,14 +177,16 @@ export function SyncScreen({
                 <button
                   className="btn"
                   type="button"
-                  onClick={() => void invoke("sync_now", { id: row.id }).then(refresh)}
+                  disabled={busyId === row.id}
+                  onClick={() => void run(row.id, () => invoke("sync_now", { id: row.id }))}
                 >
                   <RefreshCw size={14} /> Sync now
                 </button>
                 <button
                   className="btn danger"
                   type="button"
-                  onClick={() => void invoke("sync_remove", { id: row.id }).then(refresh)}
+                  disabled={busyId === row.id}
+                  onClick={() => setStopping(row)}
                 >
                   Stop syncing
                 </button>
@@ -157,7 +202,7 @@ export function SyncScreen({
           <ul>
             {conflicts.map((item) => (
               <li key={`${item.root_id}:${item.original}`}>
-                <div>
+                <div className="sync-copy">
                   <strong>{item.copy}</strong>
                   <p className="lede">Kept beside {item.original} in {item.folder}</p>
                 </div>
@@ -176,11 +221,14 @@ export function SyncScreen({
                   <button
                     className="btn"
                     type="button"
+                    disabled={busyId === item.root_id}
                     onClick={() =>
-                      void invoke("sync_dismiss_conflict", {
-                        rootId: item.root_id,
-                        original: item.original,
-                      }).then(refresh)
+                      void run(item.root_id, () =>
+                        invoke("sync_dismiss_conflict", {
+                          rootId: item.root_id,
+                          original: item.original,
+                        }),
+                      )
                     }
                   >
                     Dismiss
@@ -192,7 +240,7 @@ export function SyncScreen({
         </section>
       )}
       {adding && (
-        <Overlay label="Add a folder to sync">
+        <Overlay label="Add a folder to sync" onClose={() => setAdding(false)}>
           <form
             className="prompt"
             onSubmit={(event) => {
@@ -203,7 +251,7 @@ export function SyncScreen({
             <h2>Add a folder to sync</h2>
             <label htmlFor="sync-local">Folder on this computer</label>
             <div className="row">
-              <input id="sync-local" value={localPath} readOnly placeholder="Choose a folder" />
+              <input id="sync-local" type="text" value={localPath} readOnly placeholder="Choose a folder" />
               <button className="btn" type="button" onClick={() => void chooseFolder()}>
                 Choose
               </button>
@@ -211,6 +259,7 @@ export function SyncScreen({
             <label htmlFor="sync-remote">Name on Tessera</label>
             <input
               id="sync-remote"
+              type="text"
               value={remoteName}
               onChange={(event) => setRemoteName(event.target.value)}
               placeholder="Documents"
@@ -230,6 +279,30 @@ export function SyncScreen({
               </button>
             </div>
           </form>
+        </Overlay>
+      )}
+      {stopping && (
+        <Overlay labelledBy="stop-sync-title" onClose={() => setStopping(null)}>
+          <div className="prompt">
+            <h2 id="stop-sync-title">Stop syncing</h2>
+            <p className="lede">Stop syncing this folder? The files stay on this computer and on Tessera.</p>
+            <div className="actions">
+              <button className="btn" type="button" autoFocus onClick={() => setStopping(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn danger"
+                type="button"
+                onClick={() => {
+                  const id = stopping.id;
+                  setStopping(null);
+                  void run(id, () => invoke("sync_remove", { id }));
+                }}
+              >
+                Stop syncing
+              </button>
+            </div>
+          </div>
         </Overlay>
       )}
     </div>

@@ -217,7 +217,7 @@ export function App() {
         </div>
         <div className="nav-foot">
           <button className="nav-item" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><SettingsIcon size={16} /> Settings</button>
-          <button className="nav-item" onClick={() => invoke<Phase>("logout").then(setPhase)}><LogOut size={16} /> Log out</button>
+          <button className="nav-item" onClick={() => void invoke<Phase>("logout").then(setPhase).catch((err) => setNotice(shown(err)))}><LogOut size={16} /> Sign out</button>
         </div>
       </nav>
       <main className="main">
@@ -260,7 +260,7 @@ export function App() {
     </div>
     {notice && <Notice text={notice} onDismiss={() => setNotice(null)} />}
     {offer && (
-      <Overlay label="A newer version is available">
+      <Overlay label="A newer version is available" onClose={() => { dismissedUpdate.current = true; setOffer(null); }}>
         <form className="prompt update-prompt" onSubmit={(event) => {
           event.preventDefault();
           void invoke("open_release").catch((err) => setNotice(shown(err)));
@@ -269,7 +269,7 @@ export function App() {
           <h2>A newer version is available</h2>
           <p className="lede">You have {offer.current}. The latest is {offer.latest}.</p>
           <div className="actions">
-            <button className="btn primary" type="submit">View the release</button>
+            <button className="btn primary" type="submit">See what's new</button>
             <button className="btn" type="button" onClick={() => { dismissedUpdate.current = true; setOffer(null); }}>Not now</button>
           </div>
         </form>

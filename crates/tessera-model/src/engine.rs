@@ -87,7 +87,7 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Meta(#[from] metadata::MetaError),
-    #[error("not found: {0}")]
+    #[error("That file isn't on Tessera anymore.")]
     NotFound(String),
     #[error("{0}")]
     Blocked(String),
@@ -1861,7 +1861,7 @@ mod tests {
         let id = engine.enqueue_upload(&file, "Movies/clip.mp4").unwrap();
         wait_status(&engine, &id, JobStatus::Failed).await;
         let job = engine.db.job(&id).unwrap().unwrap();
-        assert!(job.error.unwrap().contains("40 MiB"));
+        assert!(job.error.unwrap().contains("40 MB"));
         assert_eq!(store.uploads.load(Ordering::SeqCst), 0);
         engine.stop();
     }

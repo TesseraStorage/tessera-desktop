@@ -370,6 +370,7 @@ impl Desktop {
             Arc::clone(&self.db),
             store.clone(),
             tokio::runtime::Handle::current(),
+            self.root.join("drive-staging"),
         );
         self.drive.set_store(Arc::new(catalog));
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
@@ -385,8 +386,11 @@ impl Desktop {
 
     fn logout_local(&self) {
         let _ = self.drive.disable();
+        self.drive.wipe_local_dirs();
+        self.drive.clear_store();
         self.sync.stop();
         self.sync.detach_store();
+        self.sync.clear_statuses();
         if let Some(engine) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             engine.stop();
         }
@@ -394,6 +398,10 @@ impl Desktop {
             stream.stop();
         }
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.billing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_agent_key("");
         self.display_name
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -407,6 +415,11 @@ impl Desktop {
         let _ = fs::remove_dir_all(self.root.join("cache"));
         let _ = fs::create_dir_all(self.root.join("cache"));
         let _ = fs::remove_file(self.root.join("settings.json"));
+    }
+
+    fn shutdown_background(&self) {
+        let _ = self.drive.disable();
+        self.sync.stop();
     }
 
     fn read_settings(&self) -> Settings {
@@ -465,7 +478,7 @@ async fn confirm_signup(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .phrase()
-        .ok_or("missing phrase")?
+        .ok_or("Sign in again to finish creating this account.")?
         .to_string();
     let deadline = AuthDeadline::login();
     let mut billing = BillingClient::from_env();
@@ -1192,7 +1205,7 @@ async fn play(state: State<'_, Desktop>, object_id: String) -> Result<PlayDto, S
         .db
         .object_by_id(&object_id)
         .map_err(ui_err)?
-        .ok_or("file not found")?;
+        .ok_or("That file isn't on Tessera anymore.")?;
     state.ensure_stream().await?;
     let store = state
         .store
@@ -1207,7 +1220,7 @@ async fn play(state: State<'_, Desktop>, object_id: String) -> Result<PlayDto, S
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .ok_or("player is not available")?;
+        .ok_or("The player isn't ready yet. Try again.")?;
     stream.register(
         object.object_id.clone(),
         source,
@@ -1510,7 +1523,7 @@ async fn save_diagnostics(app: AppHandle) -> Result<String, String> {
     };
     let path = path.into_path().map_err(ui_err)?;
     fs::write(&path, text).map_err(ui_err)?;
-    Ok("Saved the transfer notes.".into())
+    Ok("Saved the problem report.".into())
 }
 
 #[tauri::command]
@@ -1668,17 +1681,23 @@ fn drive_status(state: State<Desktop>) -> Result<DriveStatusDto, String> {
 }
 
 #[tauri::command]
-fn drive_enable(state: State<Desktop>) -> Result<DriveStatusDto, String> {
-    let status = state
-        .drive
-        .enable(&machine_name())
+async fn drive_enable(state: State<'_, Desktop>) -> Result<DriveStatusDto, String> {
+    let drive = Arc::clone(&state.drive);
+    let device = machine_name();
+    let status = tauri::async_runtime::spawn_blocking(move || drive.enable(&device))
+        .await
+        .map_err(|_| "Couldn't update Tessera Drive. Try again.".to_string())?
         .map_err(drive_plain)?;
     Ok(drive_dto(status, false))
 }
 
 #[tauri::command]
-fn drive_disable(state: State<Desktop>) -> Result<DriveStatusDto, String> {
-    let status = state.drive.disable().map_err(drive_plain)?;
+async fn drive_disable(state: State<'_, Desktop>) -> Result<DriveStatusDto, String> {
+    let drive = Arc::clone(&state.drive);
+    let status = tauri::async_runtime::spawn_blocking(move || drive.disable())
+        .await
+        .map_err(|_| "Couldn't update Tessera Drive. Try again.".to_string())?
+        .map_err(drive_plain)?;
     Ok(drive_dto(status, false))
 }
 
@@ -2005,6 +2024,8 @@ pub fn run() {
                 if keep {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if let Some(state) = window.app_handle().try_state::<Desktop>() {
+                    state.shutdown_background();
                 }
             }
         })
@@ -2067,8 +2088,15 @@ pub fn run() {
             check_update,
             open_release
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tessera");
+        .build(tauri::generate_context!())
+        .expect("error while running Tessera")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<Desktop>() {
+                    state.shutdown_background();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

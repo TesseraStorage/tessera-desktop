@@ -11,15 +11,15 @@ The same account works in the [Tessera command-line tool](https://github.com/Tes
 - Browse folders in a grid or a list, search, and sort. Create an empty folder.
 - Download a file or a folder to a directory you choose.
 - Move files to Trash, restore them, or delete them permanently. Trash does not empty itself.
-- Rename a file, or move it into another folder, without uploading the bytes again.
+- Move a file into another folder without uploading the bytes again.
 - Open earlier copies of a file and restore one. Uploading the same path keeps the previous copy.
 - View pictures, and play MP4, WebM, and MOV directly. Other video formats are prepared for playback on this computer.
 - See the account balance, how much is stored, and how long the balance lasts. Top up opens the account page on the Tessera website.
 - Keep a folder on this computer in sync with Tessera, including backup-only and download-only folders.
 - Thumbnails for pictures and videos. By default they are stored with your files, and this app does not list them as files.
-- Tessera Drive shows the same files in Finder, File Explorer, or Files. Files download when you open them. A Drive screen turns the drive on or off, opens it, and manages the local cache.
+- Tessera Drive shows the same files in Finder, File Explorer, or Files. Files download when you open them. A Drive screen turns the drive on or off, opens it, and frees space used by downloaded copies.
 
-A new account can upload one file of up to 40 MiB and download once. After that, uploads and downloads wait until you top up.
+During technical validation, one upload can be up to 40 MB and one download. After that, uploads and downloads wait until you top up.
 
 Open Sync to keep a folder on this computer in step with a folder on Tessera. You can pause a folder, sync it now, and choose two-way sync, backup only, or download only.
 

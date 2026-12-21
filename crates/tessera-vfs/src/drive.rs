@@ -35,7 +35,6 @@ enum Mounted {
     Cloud(crate::windows::CloudDrive),
     #[cfg(target_os = "macos")]
     Provider(crate::macos::FileProviderHost),
-    Folder,
 }
 
 pub struct DriveSupervisor {
@@ -45,6 +44,8 @@ pub struct DriveSupervisor {
     root: PathBuf,
     cache_limit: Mutex<u64>,
     needs_approval: Mutex<bool>,
+    low_balance: Mutex<bool>,
+    lifecycle: Mutex<()>,
 }
 
 impl DriveSupervisor {
@@ -56,11 +57,17 @@ impl DriveSupervisor {
             root,
             cache_limit: Mutex::new(crate::fs::DEFAULT_CACHE_SIZE),
             needs_approval: Mutex::new(false),
+            low_balance: Mutex::new(false),
+            lifecycle: Mutex::new(()),
         }
     }
 
     pub fn set_store(&self, store: Arc<dyn VfsStore>) {
         *self.store.lock() = Some(store);
+    }
+
+    pub fn clear_store(&self) {
+        *self.store.lock() = None;
     }
 
     pub fn mountpoint(&self) -> PathBuf {
@@ -84,11 +91,15 @@ impl DriveSupervisor {
             let st: Status = vfs.status();
             (st.cache_used, st.cache_limit, st.writes_paused)
         } else {
-            (0, *self.cache_limit.lock(), false)
+            (
+                cache_dir_usage(&self.root.join("drive-cache")),
+                *self.cache_limit.lock(),
+                *self.low_balance.lock(),
+            )
         };
         let phase = if !mounted {
             DrivePhase::Off
-        } else if paused {
+        } else if paused || *self.low_balance.lock() {
             DrivePhase::ReadOnly
         } else {
             DrivePhase::Connected
@@ -104,6 +115,7 @@ impl DriveSupervisor {
     }
 
     pub fn enable(&self, device: &str) -> Result<DriveStatus> {
+        let _guard = self.lifecycle.lock();
         if self.mounted.lock().is_some() {
             return Ok(self.status());
         }
@@ -111,31 +123,48 @@ impl DriveSupervisor {
             .store
             .lock()
             .clone()
-            .ok_or_else(|| VfsError::Message("not signed in".into()))?;
+            .ok_or_else(|| VfsError::Message("Sign in to turn on Tessera Drive.".into()))?;
         let mountpoint = self.mountpoint();
-        std::fs::create_dir_all(&mountpoint).map_err(|e| VfsError::Message(e.to_string()))?;
+        std::fs::create_dir_all(&mountpoint).map_err(|_| {
+            VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
+        })?;
         let opts = Options {
             cache_dir: self.root.join("drive-cache"),
             staging_dir: self.root.join("drive-staging"),
             cache_size: *self.cache_limit.lock(),
             persist_cache: true,
             device: device.to_string(),
+            read_only: false,
             ..Options::default()
         };
         let vfs = Vfs::open(store, opts)?;
+        if *self.low_balance.lock() {
+            vfs.set_writes_paused(true);
+        }
         *self.needs_approval.lock() = false;
-        let mounted = mount_native(Arc::clone(&vfs), &mountpoint, &self.root, &self.needs_approval)?;
+        let mounted = match mount_native(Arc::clone(&vfs), &mountpoint, &self.root, &self.needs_approval)
+        {
+            Ok(mounted) => mounted,
+            Err(err) => {
+                let _ = vfs.close();
+                return Err(err);
+            }
+        };
         *self.vfs.lock() = Some(vfs);
         *self.mounted.lock() = Some(mounted);
         Ok(self.status())
     }
 
     pub fn disable(&self) -> Result<DriveStatus> {
-        if let Some(vfs) = self.vfs.lock().take() {
-            vfs.close()?;
-        }
+        let _guard = self.lifecycle.lock();
+        let vfs = self.vfs.lock().take();
+        let close_err = vfs.as_ref().and_then(|vfs| vfs.close().err());
         if let Some(mounted) = self.mounted.lock().take() {
             unmount_native(mounted);
+        }
+        *self.needs_approval.lock() = false;
+        if let Some(err) = close_err {
+            return Err(err);
         }
         Ok(self.status())
     }
@@ -150,15 +179,47 @@ impl DriveSupervisor {
     pub fn clear_cache(&self) -> Result<()> {
         if let Some(vfs) = self.vfs.lock().as_ref() {
             vfs.clear_cache()?;
+        } else {
+            let dir = self.root.join("drive-cache");
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| VfsError::Message(e.to_string()))?;
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| VfsError::Message(e.to_string()))?;
         }
         Ok(())
     }
 
+    pub fn wipe_local_dirs(&self) {
+        let _ = std::fs::remove_dir_all(self.root.join("drive-cache"));
+        let _ = std::fs::remove_dir_all(self.root.join("drive-staging"));
+        let _ = std::fs::create_dir_all(self.root.join("drive-cache"));
+    }
+
     pub fn set_low_balance(&self, low: bool) {
+        *self.low_balance.lock() = low;
         if let Some(vfs) = self.vfs.lock().as_ref() {
             vfs.set_writes_paused(low);
         }
     }
+}
+
+fn cache_dir_usage(dir: &Path) -> u64 {
+    fn walk(path: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(walk(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+    walk(dir)
 }
 
 fn default_mountpoint() -> PathBuf {
@@ -186,42 +247,55 @@ fn mount_native(
 ) -> Result<Mounted> {
     #[cfg(target_os = "linux")]
     {
-        match crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint) {
-            Ok(session) => Ok(Mounted::Fuse(session)),
-            Err(_) => {
-                // Fall back to a normal folder populated from the drive so
-                // tests and machines without FUSE still have a place to open.
-                populate_folder(&vfs, mountpoint)?;
-                Ok(Mounted::Folder)
-            }
-        }
+        crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
+            .map(Mounted::Fuse)
+            .map_err(|_| {
+                VfsError::Message(
+                    "Tessera Drive couldn't appear in your file manager. Try again.".into(),
+                )
+            })
     }
     #[cfg(windows)]
     {
-        match crate::windows::CloudDrive::register(Arc::clone(&vfs), mountpoint) {
-            Ok(drive) => return Ok(Mounted::Cloud(drive)),
-            Err(_) => {
-                populate_folder(&vfs, mountpoint)?;
-                return Ok(Mounted::Folder);
-            }
-        }
+        crate::windows::CloudDrive::register(Arc::clone(&vfs), mountpoint)
+            .map(Mounted::Cloud)
+            .map_err(|_| {
+                VfsError::Message(
+                    "Tessera Drive couldn't appear in your file manager. Try again.".into(),
+                )
+            })
     }
     #[cfg(target_os = "macos")]
     {
-        let socket = _root.join("drive.sock");
-        let host = crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket)
-            .map_err(|e| VfsError::Message(e.to_string()))?;
+        let socket = app_group_socket(_root);
+        let host = crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket).map_err(|_| {
+            VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
+        })?;
         if crate::macos::register_domain().is_err() {
             *_needs_approval.lock() = true;
         }
-        populate_folder(&vfs, mountpoint)?;
-        return Ok(Mounted::Provider(host));
+        Ok(Mounted::Provider(host))
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
-        populate_folder(&vfs, mountpoint)?;
-        Ok(Mounted::Folder)
+        let _ = (vfs, mountpoint, _root, _needs_approval);
+        Err(VfsError::Message(
+            "Tessera Drive isn't available on this computer.".into(),
+        ))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn app_group_socket(fallback_root: &Path) -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let group = PathBuf::from(home)
+            .join("Library/Group Containers/group.storage.tessera.desktop/drive.sock");
+        if let Some(parent) = group.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        return group;
+    }
+    fallback_root.join("drive.sock")
 }
 
 fn unmount_native(mounted: Mounted) {
@@ -232,26 +306,5 @@ fn unmount_native(mounted: Mounted) {
         Mounted::Cloud(drive) => drive.disconnect(),
         #[cfg(target_os = "macos")]
         Mounted::Provider(_) => {}
-        Mounted::Folder => {}
     }
-}
-
-fn populate_folder(vfs: &Vfs, mountpoint: &Path) -> Result<()> {
-    fn walk(vfs: &Vfs, mountpoint: &Path, rel: &str) -> Result<()> {
-        for entry in vfs.readdir(rel)? {
-            let dest = mountpoint.join(&entry.path);
-            if entry.dir {
-                std::fs::create_dir_all(&dest).map_err(|e| VfsError::Message(e.to_string()))?;
-                walk(vfs, mountpoint, &entry.path)?;
-            } else if let Ok(data) = vfs.read_file(&entry.path) {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&dest, data).map_err(|e| VfsError::Message(e.to_string()))?;
-            }
-        }
-        Ok(())
-    }
-    std::fs::create_dir_all(mountpoint).map_err(|e| VfsError::Message(e.to_string()))?;
-    walk(vfs, mountpoint, "")
 }

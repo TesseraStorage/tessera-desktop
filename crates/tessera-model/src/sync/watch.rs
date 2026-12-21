@@ -41,8 +41,14 @@ impl FolderWatch {
             match rx.recv_timeout(left.min(Duration::from_millis(400))) {
                 Ok(()) => {
                     saw = true;
-                    // Debounce a burst of writes.
-                    while rx.recv_timeout(Duration::from_millis(400)).is_ok() {}
+                    // Debounce a burst of writes, but never wait forever.
+                    let debounce_until = Instant::now() + Duration::from_millis(400);
+                    while Instant::now() < debounce_until {
+                        let left = debounce_until.saturating_duration_since(Instant::now());
+                        if rx.recv_timeout(left.min(Duration::from_millis(50))).is_err() {
+                            break;
+                        }
+                    }
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,

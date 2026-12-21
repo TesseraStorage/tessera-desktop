@@ -167,6 +167,7 @@ export function AccountScreen({
       {banner && (
         <div className="banner" role="status">
           <p>{banner}</p>
+          <button className="btn" type="button" onClick={() => void invoke("open_dashboard")}>Top up</button>
         </div>
       )}
       <div className="stat-grid">
@@ -230,12 +231,12 @@ export function AccountScreen({
       {showGoodStandingNote(account) && (
         <div className="note" role="note">
           <Info size={16} aria-hidden="true" />
-          <p>This account is in good standing.</p>
+          <p>Your account is active and in good shape.</p>
         </div>
       )}
       <div className="actions">
-        <button className="btn primary" onClick={() => invoke("open_dashboard")}>Top up</button>
-        <button className="btn" onClick={() => invoke("open_dashboard")}>Web Dashboard</button>
+        <button className="btn primary" onClick={() => void invoke("open_dashboard").catch(() => undefined)}>Top up</button>
+        <button className="btn" onClick={() => void invoke("open_dashboard").catch(() => undefined)}>Open account page</button>
         <button className="btn" onClick={onRefresh}>Refresh</button>
         {updates && <button className="btn" onClick={onCheckUpdates}>Check for updates</button>}
       </div>

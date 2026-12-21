@@ -69,7 +69,7 @@ test("the sidebar folder tree opens, nests, and stays in step with moves", async
   await expect(page.locator(".grid").getByRole("button", { name: "Vacation" })).toBeVisible();
 
   await page.getByRole("checkbox", { name: "Select Vacation" }).click();
-  await page.getByRole("button", { name: "Move to trash" }).click();
+  await page.getByRole("button", { name: "Move to Trash" }).click();
   await expect(page.getByRole("treeitem", { name: "Vacation", exact: true })).toHaveCount(0);
   await page.getByRole("navigation").getByRole("button", { name: "Trash" }).click();
   const trashed = page.locator(".trash-list .list-row", { hasText: "Vacation" });

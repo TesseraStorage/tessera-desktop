@@ -154,6 +154,25 @@ impl MemSyncStore {
     pub fn has_trash(&self) -> bool {
         self.live_contains(".tessera-trash/")
     }
+
+    pub fn push_replace(&self, paths: &[PathInfo]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.events.clear();
+        inner.events.push(SyncEvent {
+            key: "replace:".into(),
+            deleted: false,
+            updated_at: None,
+            info: None,
+        });
+        for info in paths {
+            inner.events.push(SyncEvent {
+                key: info.object_id.clone(),
+                deleted: false,
+                updated_at: info.updated,
+                info: Some(info.clone()),
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,7 +248,10 @@ impl SyncStore for MemSyncStore {
         std::fs::write(dest, &obj.content).map_err(|e| SyncStoreError::Message(e.to_string()))?;
         if let Some(mtime) = info.mtime {
             let sys = std::time::SystemTime::from(mtime);
-            let _ = std::fs::File::open(dest).and_then(|f| f.set_modified(sys));
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dest)
+                .and_then(|f| f.set_modified(sys));
         }
         Ok(obj.content.len() as i64)
     }
@@ -273,7 +295,8 @@ impl SyncStore for MemSyncStore {
         _key: &str,
         _limit: usize,
     ) -> Result<Vec<SyncEvent>, SyncStoreError> {
-        Ok(Vec::new())
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner.events.clone())
     }
 }
 
@@ -372,6 +395,13 @@ impl SyncStore for LiveSyncStore {
             .download(&record, dest, std::sync::Arc::new(|_, _| {}), pause, &cancel)
             .await
             .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+        if let Some(mtime) = info.mtime {
+            let sys = std::time::SystemTime::from(mtime);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dest)
+                .and_then(|f| f.set_modified(sys));
+        }
         Ok(info.size)
     }
 
@@ -443,11 +473,7 @@ impl SyncStore for LiveSyncStore {
         key: &str,
         _limit: usize,
     ) -> Result<Vec<SyncEvent>, SyncStoreError> {
-        let cursor = if key.is_empty() {
-            None
-        } else {
-            Some(key.to_string())
-        };
+        let cursor = catalog_cursor(_after, key);
         let batch = self
             .store
             .sync_catalog(cursor)
@@ -455,8 +481,19 @@ impl SyncStore for LiveSyncStore {
             .map_err(|err| SyncStoreError::Message(err.to_string()))?;
         let mut events = Vec::new();
         if let Some(rows) = batch.replace {
+            events.push(SyncEvent {
+                key: "replace:".into(),
+                deleted: false,
+                updated_at: None,
+                info: None,
+            });
             for row in rows {
                 events.push(event_from_record(row, false));
+            }
+            if let Some(token) = batch.cursor {
+                if let Some(last) = events.last_mut() {
+                    last.key = token;
+                }
             }
         } else {
             for row in batch.upserts {
@@ -470,9 +507,33 @@ impl SyncStore for LiveSyncStore {
                     info: None,
                 });
             }
+            if let Some(token) = batch.cursor {
+                events.push(SyncEvent {
+                    key: token,
+                    deleted: false,
+                    updated_at: None,
+                    info: None,
+                });
+            }
         }
         Ok(events)
     }
+}
+
+fn catalog_cursor(after: Option<DateTime<Utc>>, key: &str) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    if key.contains(' ') {
+        return Some(key.to_string());
+    }
+    after.map(|stamp| {
+        format!(
+            "{} {}",
+            stamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            key
+        )
+    })
 }
 
 fn event_from_record(row: crate::catalog::ObjectRecord, deleted: bool) -> SyncEvent {

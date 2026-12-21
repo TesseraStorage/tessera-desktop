@@ -265,7 +265,7 @@ test("review every screen in light and dark", async ({ page }) => {
       await expect(page.locator(".scrim")).toHaveCount(0);
       await expect(page.locator("#inspector").getByText("Modified")).toBeVisible();
       expect(await barHolds(selection)).toBe(true);
-      await inside(page, page.getByRole("button", { name: "Move to trash" }), "move to trash");
+      await inside(page, page.getByRole("button", { name: "Move to Trash" }), "move to Trash");
       const tile = await page.locator(".tile.selected").boundingBox();
       const panelBox = await page.locator("#inspector").boundingBox();
       if (tile && panelBox) {
@@ -387,7 +387,7 @@ test("review every screen in light and dark", async ({ page }) => {
       await page.getByRole("button", { name: "Where it's going" }).first().click();
       const map = page.getByRole("dialog", { name: "Where it's going" });
       await inside(page, map, "map");
-      await expect(map.getByText("Stored on 2 hosts")).toBeVisible();
+      await expect(map.getByText("Stored in 2 places. A larger blue dot means more of the file is stored there.")).toBeVisible();
       await expect(map.locator(".you")).toBeVisible();
       await expect(map.locator(".home")).toBeVisible();
       await expect(map.locator(".pin")).toHaveCount(2);
