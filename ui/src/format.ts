@@ -18,6 +18,13 @@ export function formatUsd(raw: string | null | undefined): string {
   return value.toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 4 });
 }
 
+/** Small transfer costs stay visible instead of rounding to $0.00. */
+export function formatUsdCost(value: number): string {
+  if (!Number.isFinite(value)) return "—";
+  const digits = Math.abs(value) > 0 && Math.abs(value) < 0.01 ? 6 : 2;
+  return value.toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: digits });
+}
+
 /** Same cutoff as `tessera account`: a day count past ten 365-day years. */
 const TEN_YEARS_DAYS = 10 * 365;
 const YEAR_DAYS = 365;

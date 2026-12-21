@@ -39,7 +39,7 @@ pub struct SyncEvent {
     pub info: Option<PathInfo>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SyncStoreError {
     #[error("{0}")]
     Message(String),
@@ -66,6 +66,14 @@ impl SyncStoreError {
 #[async_trait]
 pub trait SyncStore: Send + Sync {
     async fn upload(&self, req: UploadRequest) -> Result<PathInfo, SyncStoreError>;
+    /// Upload two or more files together. The default path uploads each file on its own.
+    async fn upload_batch(&self, reqs: &[UploadRequest]) -> Vec<Result<PathInfo, SyncStoreError>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.upload(req.clone()).await);
+        }
+        out
+    }
     async fn download(&self, info: &PathInfo, dest: &Path) -> Result<i64, SyncStoreError>;
     async fn reattach(&self, from: &PathInfo, new_path: &str) -> Result<PathInfo, SyncStoreError>;
     async fn live_paths(&self) -> Result<HashMap<String, PathInfo>, SyncStoreError>;
@@ -324,6 +332,18 @@ impl LiveSyncStore {
             machine: machine.into(),
         }
     }
+
+    fn path_info(&self, record: crate::catalog::ObjectRecord) -> PathInfo {
+        PathInfo {
+            object_id: record.object_id,
+            path: record.remote_path,
+            sha256: record.sha256,
+            size: record.size,
+            mtime: record.mtime.as_deref().and_then(parse_time),
+            machine: self.machine.clone(),
+            updated: parse_time(&record.remote_updated),
+        }
+    }
 }
 
 #[async_trait]
@@ -359,15 +379,80 @@ impl SyncStore for LiveSyncStore {
                     SyncStoreError::Message(err.to_string())
                 }
             })?;
-        Ok(PathInfo {
-            object_id: record.object_id,
-            path: record.remote_path,
-            sha256: record.sha256,
-            size: record.size,
-            mtime: record.mtime.as_deref().and_then(parse_time),
-            machine: self.machine.clone(),
-            updated: parse_time(&record.remote_updated),
-        })
+        Ok(self.path_info(record))
+    }
+
+    async fn upload_batch(&self, reqs: &[UploadRequest]) -> Vec<Result<PathInfo, SyncStoreError>> {
+        let sizes: Vec<u64> = reqs.iter().map(|req| req.size.max(0) as u64).collect();
+        let batches = crate::pack::plan_upload_batches(&sizes);
+        let mut out: Vec<Result<PathInfo, SyncStoreError>> = (0..reqs.len())
+            .map(|_| Err(SyncStoreError::Message("upload did not finish".into())))
+            .collect();
+        for batch in batches {
+            match batch {
+                crate::pack::UploadBatch::Single(index) => {
+                    out[index] = self.upload(reqs[index].clone()).await;
+                }
+                crate::pack::UploadBatch::Packed(indexes) => {
+                    let files: Vec<crate::store::PackedFile> = indexes
+                        .iter()
+                        .map(|index| {
+                            let req = &reqs[*index];
+                            crate::store::PackedFile {
+                                job_id: "sync".into(),
+                                local: req.local_path.clone(),
+                                meta: FileMeta {
+                                    name: req.name.clone(),
+                                    path: req.rel_path.clone(),
+                                    sha256: req.hash.clone(),
+                                    size: req.size,
+                                    mode: "0644".into(),
+                                    mtime: req.mtime.unwrap_or_else(Utc::now),
+                                    machine: self.machine.clone(),
+                                    root: req.root.clone(),
+                                },
+                            }
+                        })
+                        .collect();
+                    let pause = std::sync::Arc::new(PauseGate::new());
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    match self
+                        .store
+                        .upload_packed(
+                            &files,
+                            std::sync::Arc::new(|_, _| {}),
+                            pause,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(records) if records.len() == indexes.len() => {
+                            for (slot, record) in indexes.iter().zip(records) {
+                                out[*slot] = Ok(self.path_info(record));
+                            }
+                        }
+                        Ok(_) => {
+                            for index in indexes {
+                                out[index] = Err(SyncStoreError::Message(
+                                    "The upload could not finish. Try again.".into(),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            let mapped = if err.is_payment_required() {
+                                SyncStoreError::PaymentRequired
+                            } else {
+                                SyncStoreError::Message(err.to_string())
+                            };
+                            for index in indexes {
+                                out[index] = Err(mapped.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     async fn download(&self, info: &PathInfo, dest: &Path) -> Result<i64, SyncStoreError> {

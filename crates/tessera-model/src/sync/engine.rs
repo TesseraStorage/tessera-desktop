@@ -832,9 +832,32 @@ impl<'a> SyncEngine<'a> {
             self.uploads_paused = true;
             self.pause_reason = LOW_BALANCE_PAUSE.into();
         }
+        let upload_paths: Vec<String> = ops
+            .iter()
+            .filter(|op| op.kind == OpKind::Upload)
+            .map(|op| op.path.clone())
+            .collect();
+        let pack_uploads = upload_paths.len() >= 2;
+        let mut packed_done = false;
         for op in &ops {
             if self.uploads_paused && is_upload_op(op.kind) {
                 res.skipped += 1;
+                continue;
+            }
+            if pack_uploads && op.kind == OpKind::Upload {
+                if packed_done {
+                    continue;
+                }
+                packed_done = true;
+                if let Err(err) = self.do_upload_batch(&upload_paths, &mut res).await {
+                    if err.is_payment_required() {
+                        self.uploads_paused = true;
+                        self.pause_reason = LOW_BALANCE_PAUSE.into();
+                        res.skipped += upload_paths.len() as u32;
+                        continue;
+                    }
+                    res.errors.push(err.to_string());
+                }
                 continue;
             }
             if let Err(err) = self.apply_op(op, &mut res).await {
@@ -892,6 +915,65 @@ impl<'a> SyncEngine<'a> {
         ent.deleted_remote = false;
         self.state.apply_remote_event(p, &info);
         res.uploaded += 1;
+        Ok(())
+    }
+
+    async fn do_upload_batch(
+        &mut self,
+        paths: &[String],
+        res: &mut SyncResult,
+    ) -> Result<(), SyncStoreError> {
+        let mut reqs = Vec::new();
+        let mut locals = Vec::new();
+        for path in paths {
+            let lf = self
+                .local_file_for(path)
+                .cloned()
+                .ok_or_else(|| SyncStoreError::Message("local file disappeared".into()))?;
+            reqs.push(UploadRequest {
+                local_path: lf.abs_path.clone(),
+                rel_path: self.remote_path(path),
+                name: base_name(path).to_string(),
+                hash: lf.hash.clone(),
+                size: lf.size,
+                mtime: Some(lf.mtime),
+                root: self.cfg.id.clone(),
+            });
+            locals.push((path.clone(), lf));
+        }
+        let outcomes = self.store.upload_batch(&reqs).await;
+        if outcomes.len() != paths.len() {
+            return Err(SyncStoreError::Message(
+                "The upload could not finish. Try again.".into(),
+            ));
+        }
+        let mut first_error = None;
+        for ((path, lf), outcome) in locals.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(info) => {
+                    let ent = self.state.entry(&path);
+                    ent.base_sha256 = lf.hash.clone();
+                    ent.object_id = info.object_id.clone();
+                    ent.remote_path = info.path.clone();
+                    ent.size = lf.size;
+                    ent.mtime = Some(lf.mtime);
+                    ent.deleted_local = false;
+                    ent.deleted_remote = false;
+                    self.state.apply_remote_event(&path, &info);
+                    res.uploaded += 1;
+                }
+                Err(err) => {
+                    if err.is_payment_required() {
+                        return Err(err);
+                    }
+                    res.errors.push(format!("{path}: {err}"));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        let _ = first_error;
         Ok(())
     }
 

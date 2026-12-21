@@ -1,9 +1,11 @@
-import { useEffect, useReducer, useRef } from "react";
-import { Info, Pencil } from "lucide-react";
+import { useEffect, useReducer, useRef, useState } from "react";
+import { Info, Loader2, Pencil } from "lucide-react";
 import { invoke } from "../api";
 import { ExplainRow } from "../components/Explain";
+import { Overlay } from "../components/Overlay";
 import { formatBytes, formatDaysLeft, formatDaysLeftNote, formatUsd } from "../format";
-import type { Account } from "../types";
+import { costLine, monthlyLine, savedLine, spaceLine } from "../optimizeCopy";
+import type { Account, OptimizePreview } from "../types";
 import { reduceUsernameEdit, usernameEdit, usernameSaveError } from "../username";
 import { accountStatus, plainGateBanner } from "../words";
 
@@ -158,6 +160,52 @@ export function AccountScreen({
   const daily = formatUsd(account.storage_daily_usd);
   const broke = !balanceAboveZero(account.balance_display);
   const banner = plainGateBanner(account.gate.summary, account.gate.can_upload, account.gate.can_download);
+  const [preview, setPreview] = useState<OptimizePreview | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [optimizeError, setOptimizeError] = useState<string | null>(null);
+  const [doneMessage, setDoneMessage] = useState<string | null>(null);
+
+  async function openOptimize() {
+    if (checking || running) return;
+    setOptimizeError(null);
+    setDoneMessage(null);
+    setChecking(true);
+    try {
+      const next = await invoke<OptimizePreview>("optimize_preview");
+      setPreview(next);
+    } catch {
+      setOptimizeError("Couldn't check your stored files. Try again.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function confirmOptimize() {
+    if (!preview?.can_confirm || running) return;
+    setRunning(true);
+    setOptimizeError(null);
+    try {
+      const next = await invoke<OptimizePreview>("optimize_run");
+      setPreview(null);
+      setDoneMessage(next.message || "Storage is optimized. Your files now use less space.");
+      onRefresh();
+    } catch (err) {
+      const text = typeof err === "string" ? err : "Couldn't optimize storage. Your files were left as they are.";
+      setOptimizeError(text);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  function closeOptimize() {
+    if (running) {
+      void invoke("optimize_cancel");
+      return;
+    }
+    setPreview(null);
+  }
+
   return (
     <div className="content account">
       <h1>Account</h1>
@@ -205,6 +253,13 @@ export function AccountScreen({
           {bytes(account.network_bytes)}
         </ExplainRow>
       </dl>
+      <div className="actions">
+        <button className="btn" onClick={() => void openOptimize()} disabled={checking || running}>
+          {checking ? <><Loader2 size={14} className="spin" /> Checking storage…</> : "Optimize storage"}
+        </button>
+      </div>
+      {doneMessage && <p className="note" role="status">{doneMessage}</p>}
+      {optimizeError && !preview && <p className="error" role="status">{optimizeError}</p>}
       <h2>Details</h2>
       <dl>
         <dt>{account.username ? "Username" : "Account ID"}</dt>
@@ -242,6 +297,49 @@ export function AccountScreen({
       </div>
       {version && <p className="legal">Version {version}</p>}
       <p className="legal">Top up opens your account page in the browser, where you can add funds.</p>
+      {preview && (
+        <Overlay labelledBy="optimize-storage-title" onClose={closeOptimize}>
+          <div className="prompt">
+            <h2 id="optimize-storage-title">Optimize storage</h2>
+            {preview.nothing_to_do ? (
+              <p className="lede">{preview.message || "Your storage is already optimized."}</p>
+            ) : (
+              <>
+                <p className="lede">Small files can share space so Stored goes down.</p>
+                <dl>
+                  <dt>Stored</dt>
+                  <dd>{spaceLine(preview)}</dd>
+                  <dt>Space saved</dt>
+                  <dd>{savedLine(preview)}</dd>
+                  <dt>One-off transfer cost</dt>
+                  <dd>{costLine(preview)}</dd>
+                  <dt>Monthly storage savings</dt>
+                  <dd>{monthlyLine(preview)}</dd>
+                  <dt>Payback</dt>
+                  <dd>{preview.payback}</dd>
+                </dl>
+                {preview.funds_message && <p className="error" role="status">{preview.funds_message}</p>}
+                {optimizeError && <p className="error" role="status">{optimizeError}</p>}
+                {running && (
+                  <p className="lede" role="status">
+                    <Loader2 size={14} className="spin" /> Optimizing storage…
+                  </p>
+                )}
+              </>
+            )}
+            <div className="actions">
+              {!preview.nothing_to_do && (
+                <button className="btn primary" disabled={!preview.can_confirm || running} onClick={() => void confirmOptimize()}>
+                  Optimize storage
+                </button>
+              )}
+              <button className="btn" onClick={closeOptimize} disabled={running}>
+                {preview.nothing_to_do ? "Close" : "Cancel"}
+              </button>
+            </div>
+          </div>
+        </Overlay>
+      )}
     </div>
   );
 }

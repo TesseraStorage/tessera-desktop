@@ -15,6 +15,8 @@ pub mod engine;
 pub mod media;
 pub mod metadata;
 pub mod mp4;
+pub mod optimize;
+pub mod pack;
 pub mod paths;
 pub mod pause;
 pub mod prefetch;
@@ -46,7 +48,12 @@ pub use store::{
     auth_failure_is_transient, plain_window_error, BUSY_MESSAGE, REJECTED_MESSAGE,
     UNREACHABLE_MESSAGE,
 };
-pub use store::{ObjectStore, StoreError};
+pub use optimize::{
+    apply_optimize_plan, balance_covers, build_optimize_plan, payback_phrase, OptimizePlan,
+    OptimizeRates,
+};
+pub use pack::{is_packable, plan_upload_batches, UploadBatch};
+pub use store::{ObjectLayout, ObjectStore, PackedFile, SlabSlice, StoreError};
 pub use sync::{
     SyncConflict, SyncMode, SyncRoot, SyncRootStatus, SyncSupervisor, LOW_BALANCE_PAUSE,
 };
