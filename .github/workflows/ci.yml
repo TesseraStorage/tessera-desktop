@@ -63,7 +63,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev libfuse3-dev fuse3
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev libfuse3-dev fuse3 binutils
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -76,7 +76,7 @@ jobs:
         run: python3 scripts/fetch-ffmpeg.py
       - name: Build
         run: ./ui/node_modules/.bin/tauri build --bundles deb
-      - name: Package layout
+      - name: Package layout and shared libraries
         run: python3 scripts/check-package-layout.py target/release/bundle
       - uses: actions/upload-artifact@v4
         with:
@@ -170,7 +170,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev rpm libfuse2 libfuse3-dev fuse3 file
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config libdbus-1-dev rpm cpio libfuse2 libfuse3-dev fuse3 file binutils
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -221,7 +221,7 @@ jobs:
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID || true
           fi
           ./ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
-      - name: Package layout
+      - name: Package layout and shared libraries
         if: runner.os == 'Linux'
         run: python3 scripts/check-package-layout.py target/release/bundle
       - name: Launch smoke test
