@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -100,7 +101,7 @@ pub struct SyncSupervisor {
     wake_pending: AtomicBool,
     running: AtomicBool,
     low_balance_failures: Mutex<u32>,
-    sync_failures: Mutex<u32>,
+    sync_failures: Mutex<HashMap<String, u32>>,
     roots: Mutex<HashMap<String, RootGuard>>,
     hold: AtomicBool,
 }
@@ -118,7 +119,7 @@ impl SyncSupervisor {
             wake_pending: AtomicBool::new(false),
             running: AtomicBool::new(false),
             low_balance_failures: Mutex::new(0),
-            sync_failures: Mutex::new(0),
+            sync_failures: Mutex::new(HashMap::new()),
             roots: Mutex::new(HashMap::new()),
             hold: AtomicBool::new(false),
         })
@@ -338,6 +339,7 @@ impl SyncSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.clear_failures(id);
         self.request_wake();
         Ok(())
     }
@@ -365,11 +367,19 @@ impl SyncSupervisor {
             .map_err(|_| "Couldn't check this folder's sync. Try again.".to_string())
     }
 
-    pub fn reset_retry_wait(&self) {
-        *self
-            .sync_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = 0;
+    pub fn reset_retry_wait(&self, id: Option<&str>) {
+        {
+            let mut failures = self
+                .sync_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match id {
+                Some(id) => {
+                    failures.remove(id);
+                }
+                None => failures.clear(),
+            }
+        }
         *self
             .low_balance_failures
             .lock()
@@ -397,7 +407,7 @@ impl SyncSupervisor {
     }
 
     pub async fn sync_now_from_user(&self, id: Option<&str>) -> Result<(), String> {
-        self.reset_retry_wait();
+        self.reset_retry_wait(id);
         self.sync_now(id).await
     }
 
@@ -415,21 +425,7 @@ impl SyncSupervisor {
                 watch = FolderWatch::start(&paths);
                 watched = paths;
             }
-            let failures = *self
-                .sync_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let low = *self
-                .low_balance_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let wait = if failures > 0 {
-                failure_backoff(failures, POLL_INTERVAL)
-            } else if low > 0 {
-                upload_backoff(POLL_INTERVAL, low)
-            } else {
-                POLL_INTERVAL
-            };
+            let wait = self.retry_wait();
             if self.wake_pending.swap(false, Ordering::SeqCst) {
                 // A wake arrived while the last pass was running.
             } else if let Some(current) = watch.take() {
@@ -479,7 +475,7 @@ impl SyncSupervisor {
             Ok(state) => state,
             Err(err) => {
                 log_line(&format!("Sync saving step failed: {err}"));
-                self.note_failure();
+                self.note_failure(&root.id);
                 self.set_status(
                     root,
                     "Needs attention",
@@ -510,7 +506,7 @@ impl SyncSupervisor {
                 }
                 if let Err(err) = self.db.save_sync_state(&engine.state) {
                     log_line(&format!("Sync saving step failed: {err}"));
-                    self.note_failure();
+                    self.note_failure(&root.id);
                     self.set_status(root, "Needs attention", SAVE_ERROR, 0, 0, &[]);
                     return;
                 }
@@ -539,7 +535,7 @@ impl SyncSupervisor {
                         &[],
                     );
                 } else if !result.errors.is_empty() {
-                    self.note_failure();
+                    self.note_failure(&root.id);
                     let failures = if result.failures.is_empty() {
                         vec![PARTIAL_ERROR.to_string()]
                     } else {
@@ -551,10 +547,7 @@ impl SyncSupervisor {
                         .low_balance_failures
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = 0;
-                    *self
-                        .sync_failures
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = 0;
+                    self.clear_failures(&root.id);
                     let total = result.uploaded + result.downloaded + result.moved;
                     if total > 0 {
                         self.set_status(root, "Up to date", "Up to date", total, total, &[]);
@@ -568,7 +561,7 @@ impl SyncSupervisor {
                 if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
                     return;
                 }
-                self.note_failure();
+                self.note_failure(&root.id);
                 let detail = plain_pass_error(&err);
                 log_line(&format!(
                     "Sync {} step failed: {}",
@@ -631,12 +624,60 @@ impl SyncSupervisor {
         })
     }
 
-    fn note_failure(&self) {
+    fn note_failure(&self, id: &str) {
         let mut failures = self
             .sync_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *failures = failures.saturating_add(1);
+        let count = failures.entry(id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn clear_failures(&self, id: &str) {
+        self.sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    #[cfg(test)]
+    fn failure_count(&self, id: &str) -> u32 {
+        self.sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn retry_wait(&self) -> Duration {
+        let roots = self.db.list_sync_roots().unwrap_or_default();
+        let failures = self
+            .sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut wait: Option<Duration> = None;
+        for root in roots.iter().filter(|root| root.enabled && !root.paused) {
+            let count = failures.get(&root.id).copied().unwrap_or(0);
+            if count == 0 {
+                return self.low_balance_wait();
+            }
+            let folder_wait = failure_backoff(count, POLL_INTERVAL);
+            wait = Some(wait.map(|current| current.min(folder_wait)).unwrap_or(folder_wait));
+        }
+        wait.unwrap_or_else(|| self.low_balance_wait())
+    }
+
+    fn low_balance_wait(&self) -> Duration {
+        let low = *self
+            .low_balance_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if low > 0 {
+            upload_backoff(POLL_INTERVAL, low)
+        } else {
+            POLL_INTERVAL
+        }
     }
 
     fn set_status(
@@ -1013,10 +1054,87 @@ mod tests {
     #[test]
     fn user_sync_now_resets_backoff() {
         let (_dir, _db, supervisor, _store) = setup();
-        supervisor.note_failure();
-        supervisor.note_failure();
-        assert_eq!(*supervisor.sync_failures.lock().unwrap(), 2);
-        supervisor.reset_retry_wait();
-        assert_eq!(*supervisor.sync_failures.lock().unwrap(), 0);
+        supervisor.note_failure("docs");
+        supervisor.note_failure("docs");
+        supervisor.note_failure("photos");
+        assert_eq!(supervisor.failure_count("docs"), 2);
+        assert_eq!(supervisor.failure_count("photos"), 1);
+        supervisor.reset_retry_wait(Some("docs"));
+        assert_eq!(supervisor.failure_count("docs"), 0);
+        assert_eq!(supervisor.failure_count("photos"), 1);
+    }
+
+    #[tokio::test]
+    async fn packed_sync_failures_do_not_leave_transfer_rows_running() {
+        async fn assert_no_running(label: &str, prepare: impl FnOnce(&MemSyncStore, &std::path::Path)) {
+            let (dir, db, supervisor, store) = setup();
+            let local = dir.path().join("Docs");
+            fs::create_dir_all(&local).unwrap();
+            fs::write(local.join("a.txt"), b"aaaa").unwrap();
+            fs::write(local.join("b.txt"), b"bbbb").unwrap();
+            prepare(&store, &local);
+            let root = supervisor
+                .add_root(local.to_string_lossy().into(), "Docs".into(), "backup".into())
+                .unwrap();
+            supervisor.sync_now(Some(&root.id)).await.unwrap();
+            let jobs = db.jobs().unwrap();
+            let running: Vec<_> = jobs
+                .iter()
+                .filter(|job| job.id.starts_with("sync-") && job.status == JobStatus::Running)
+                .collect();
+            assert!(
+                running.is_empty(),
+                "{label} left transfer rows running: {running:?}"
+            );
+        }
+
+        assert_no_running("low-balance pause", |store, _local| {
+            store.set_blocked(true);
+        })
+        .await;
+        assert_no_running("whole-batch error", |store, _local| {
+            store.set_short_batch(true);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failing_folder_does_not_slow_another_healthy_folder() {
+        let (dir, _db, supervisor, _store) = setup();
+        let healthy = dir.path().join("Healthy");
+        let failing = dir.path().join("Failing");
+        fs::create_dir_all(&healthy).unwrap();
+        fs::create_dir_all(&failing).unwrap();
+        fs::write(healthy.join("ok.txt"), b"ok").unwrap();
+        fs::write(failing.join("bad.txt"), b"bad").unwrap();
+        let healthy_root = supervisor
+            .add_root(healthy.to_string_lossy().into(), "Healthy".into(), "backup".into())
+            .unwrap();
+        let failing_root = supervisor
+            .add_root(failing.to_string_lossy().into(), "Failing".into(), "backup".into())
+            .unwrap();
+        supervisor.sync_now(Some(&healthy_root.id)).await.unwrap();
+        assert_eq!(supervisor.failure_count(&healthy_root.id), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&failing, fs::Permissions::from_mode(0o000)).unwrap();
+            supervisor.sync_now(Some(&failing_root.id)).await.unwrap();
+            fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(supervisor.failure_count(&failing_root.id) > 0);
+            assert_eq!(supervisor.failure_count(&healthy_root.id), 0);
+            assert_eq!(supervisor.retry_wait(), crate::sync::watch::POLL_INTERVAL);
+            fs::write(healthy.join("later.txt"), b"later").unwrap();
+            supervisor.sync_now(Some(&healthy_root.id)).await.unwrap();
+            let status = supervisor
+                .statuses()
+                .into_iter()
+                .find(|s| s.id == healthy_root.id)
+                .unwrap();
+            assert_eq!(status.status, "Up to date");
+            supervisor.sync_now_from_user(Some(&failing_root.id)).await.unwrap();
+            assert_eq!(supervisor.failure_count(&failing_root.id), 0);
+            assert_eq!(supervisor.failure_count(&healthy_root.id), 0);
+        }
     }
 }
