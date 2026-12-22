@@ -2435,7 +2435,7 @@ mod drive_plain_tests {
 
     #[test]
     fn missing_linux_fuse_reaches_the_window() {
-        let message = "Linux FUSE (fuse3) is needed to mount Tessera Drive. Files, Sync, Trash, Account, and Optimize storage still work.";
+        let message = "This computer needs the Linux drive helper before Tessera Drive can appear in Files. Files, Sync, Trash, Account, and Optimize storage still work.";
         assert_eq!(
             drive_plain(VfsError::Message(message.into())),
             message
@@ -2450,6 +2450,7 @@ mod drive_plain_tests {
         assert_eq!(shown, "Couldn't update Tessera Drive. Try again.");
         assert!(!shown.to_lowercase().contains("fusermount"));
         assert!(!shown.to_lowercase().contains("os error"));
+        assert!(!shown.to_lowercase().contains("fuse"));
     }
 }
 

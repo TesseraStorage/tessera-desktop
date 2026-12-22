@@ -24,9 +24,9 @@ use crate::fs::{OpenFlags, Vfs};
 const TTL: Duration = Duration::from_secs(1);
 const ROOT: u64 = 1;
 
-/// Shown when Drive cannot mount because Linux FUSE is missing.
+/// Shown when Drive cannot mount because the Linux drive helper is missing.
 /// Keep this free of helper names, paths, and OS error text.
-pub const FUSE_NEEDED_MESSAGE: &str = "Linux FUSE (fuse3) is needed to mount Tessera Drive. Files, Sync, Trash, Account, and Optimize storage still work.";
+pub const FUSE_NEEDED_MESSAGE: &str = "This computer needs the Linux drive helper before Tessera Drive can appear in Files. Files, Sync, Trash, Account, and Optimize storage still work.";
 
 const FILE_MANAGER_MOUNT_FAILED: &str =
     "Tessera Drive couldn't appear in your file manager. Try again.";
@@ -623,8 +623,7 @@ mod tests {
         let err = Error::new(ErrorKind::NotFound, "No such file or directory (os error 2)");
         let message = fuse_mount_user_message(&err);
         assert_eq!(message, FUSE_NEEDED_MESSAGE);
-        assert!(message.contains("Linux FUSE"));
-        assert!(message.contains("fuse3"));
+        assert!(message.contains("Linux drive helper"));
         assert!(message.contains("Files"));
         assert!(message.contains("Sync"));
         assert!(message.contains("Trash"));
@@ -632,6 +631,7 @@ mod tests {
         assert!(message.contains("Optimize storage"));
         let lower = message.to_lowercase();
         assert!(!lower.contains("os error"));
+        assert!(!lower.contains("fuse"));
         assert!(!lower.contains("fusermount"));
         assert!(!lower.contains("libfuse"));
         assert!(!lower.contains("errno"));

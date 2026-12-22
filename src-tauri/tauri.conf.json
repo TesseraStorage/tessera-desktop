@@ -7,6 +7,7 @@
     "beforeDevCommand": "npm --prefix ../ui run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "python3 ../scripts/fetch-ffmpeg.py && npm --prefix ../ui run build",
+    "beforeBundleCommand": "bash ../scripts/build-file-provider.sh",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -48,8 +49,12 @@
       }
     },
     "macOS": {
-      "minimumSystemVersion": "26.0",
-      "entitlements": "entitlements.plist"
+      "minimumSystemVersion": "13.0",
+      "entitlements": "entitlements.plist",
+      "files": {
+        "PlugIns/TesseraFileProvider.appex": "../target/fileprovider/TesseraFileProvider.appex",
+        "MacOS/tessera-register-domain": "../target/release/tessera-register-domain"
+      }
     }
   }
 }

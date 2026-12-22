@@ -142,8 +142,12 @@ impl DriveSupervisor {
             vfs.set_writes_paused(true);
         }
         *self.needs_approval.lock() = false;
-        let mounted = match mount_native(Arc::clone(&vfs), &mountpoint, &self.root, &self.needs_approval)
-        {
+        let mounted = match mount_native(
+            Arc::clone(&vfs),
+            &mountpoint,
+            &self.root,
+            &self.needs_approval,
+        ) {
             Ok(mounted) => mounted,
             Err(err) => {
                 let _ = vfs.close();
@@ -239,6 +243,34 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub const DRIVE_MOUNT_USER_MESSAGE: &str =
+    "Tessera Drive couldn't appear in your file manager. Try again.";
+
+pub fn linux_mount_messages(detail: &str) -> (String, String) {
+    (
+        format!("Tessera Drive could not be mounted: {detail}"),
+        DRIVE_MOUNT_USER_MESSAGE.to_string(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_failure(err: std::io::Error) -> VfsError {
+    let user = crate::linux::fuse_mount_user_message(&err);
+    let (log, _) = linux_mount_messages(&err.to_string());
+    eprintln!("{log}");
+    if user == crate::linux::FUSE_NEEDED_MESSAGE {
+        eprintln!("Linux fuse3 drive helper is missing");
+    }
+    VfsError::Message(user.into())
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+fn linux_mount_failure(err: impl std::fmt::Display) -> VfsError {
+    let (log, user) = linux_mount_messages(&err.to_string());
+    eprintln!("{log}");
+    VfsError::Message(user)
+}
+
 fn mount_native(
     vfs: Arc<Vfs>,
     mountpoint: &Path,
@@ -249,7 +281,7 @@ fn mount_native(
     {
         crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
             .map(Mounted::Fuse)
-            .map_err(|err| VfsError::Message(crate::linux::fuse_mount_user_message(&err).into()))
+            .map_err(linux_mount_failure)
     }
     #[cfg(windows)]
     {
@@ -264,9 +296,12 @@ fn mount_native(
     #[cfg(target_os = "macos")]
     {
         let socket = app_group_socket(_root);
-        let host = crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket).map_err(|_| {
-            VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
-        })?;
+        let host =
+            crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket).map_err(|_| {
+                VfsError::Message(
+                    "Tessera Drive couldn't start on this computer. Try again.".into(),
+                )
+            })?;
         if crate::macos::register_domain().is_err() {
             *_needs_approval.lock() = true;
         }
@@ -301,6 +336,54 @@ fn unmount_native(mounted: Mounted) {
         #[cfg(windows)]
         Mounted::Cloud(drive) => drive.disconnect(),
         #[cfg(target_os = "macos")]
-        Mounted::Provider(_) => {}
+        Mounted::Provider(_) => {
+            if let Err(err) = crate::macos::unregister_domain() {
+                eprintln!("File Provider domain could not be removed: {err}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_mount_error_is_logged_and_ui_stays_plain() {
+        let raw = "fusermount3: mount failed: Permission denied";
+        let (log, user) = linux_mount_messages(raw);
+        assert!(log.contains(raw), "log should keep the real mount error");
+        assert_eq!(user, DRIVE_MOUNT_USER_MESSAGE);
+        let lower = user.to_ascii_lowercase();
+        assert!(!lower.contains("fuse"));
+        assert!(!lower.contains("cfapi"));
+        assert!(!lower.contains("fileprovider"));
+        assert!(!user.contains("Permission denied"));
+        assert!(!user.contains(raw));
+    }
+
+    #[test]
+    fn linux_mount_failure_returns_plain_user_message() {
+        #[cfg(target_os = "linux")]
+        let err = linux_mount_failure(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let err = linux_mount_failure("permission denied");
+        match err {
+            VfsError::Message(text) => {
+                #[cfg(target_os = "linux")]
+                if !crate::linux::linux_fuse_runtime_ready() {
+                    assert_eq!(text, crate::linux::FUSE_NEEDED_MESSAGE);
+                } else {
+                    assert_eq!(text, DRIVE_MOUNT_USER_MESSAGE);
+                }
+                #[cfg(not(target_os = "linux"))]
+                assert_eq!(text, DRIVE_MOUNT_USER_MESSAGE);
+                assert!(!text.to_ascii_lowercase().contains("fuse"));
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
     }
 }

@@ -14,7 +14,7 @@ cp "$src/Info.plist" "$out/Contents/Info.plist"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 xcrun swiftc \
   -sdk "$sdk" \
-  -target "$(uname -m)-apple-macosx26.0" \
+  -target "$(uname -m)-apple-macosx13.0" \
   -module-name TesseraFileProvider \
   -emit-executable \
   -framework FileProvider \
@@ -26,7 +26,7 @@ xcrun swiftc \
 mkdir -p "$root/target/release" "$root/target/debug"
 xcrun swiftc \
   -sdk "$sdk" \
-  -target "$(uname -m)-apple-macosx26.0" \
+  -target "$(uname -m)-apple-macosx13.0" \
   -framework FileProvider \
   -framework Foundation \
   -o "$root/target/release/tessera-register-domain" \
