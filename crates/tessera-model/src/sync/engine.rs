@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 
 use super::ignore::Ignore;
 use super::paths::{
-    conflict_name, is_conflict_copy, is_reserved_sync_path, nfc_path, path_key, slash_rel,
-    unsafe_path_reason,
+    conflict_name, is_conflict_copy, is_reserved_sync_path, nfc_path, path_key, remote_slash,
+    slash_rel, unsafe_path_reason,
 };
 use super::state::{EntryState, RemoteEntry, SyncState};
 use super::store::{PathInfo, SyncStore, SyncStoreError, UploadRequest};
@@ -89,8 +89,44 @@ pub struct SyncResult {
     pub uploads_paused: bool,
     pub pause_reason: String,
     pub errors: Vec<String>,
+    pub failures: Vec<String>,
     #[allow(dead_code)]
     pub ops: Vec<Op>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStep {
+    Listing,
+    Scanning,
+    Applying,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPassError {
+    pub step: SyncStep,
+    pub source: SyncStoreError,
+}
+
+impl std::fmt::Display for SyncPassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+pub type ProgressFn = std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>;
+pub type TransferFn = std::sync::Arc<dyn Fn(SyncTransfer) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct SyncTransfer {
+    pub path: String,
+    pub remote_path: String,
+    pub local_path: PathBuf,
+    pub upload: bool,
+    pub size: i64,
+    pub done: bool,
+    pub ok: bool,
+    #[allow(dead_code)]
+    pub error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +152,8 @@ pub struct SyncEngine<'a> {
     skipped_local: HashSet<String>,
     uploads_paused: bool,
     pause_reason: String,
+    pub progress: Option<ProgressFn>,
+    pub transfer: Option<TransferFn>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -134,22 +172,46 @@ impl<'a> SyncEngine<'a> {
             skipped_local: HashSet::new(),
             uploads_paused: false,
             pause_reason: String::new(),
+            progress: None,
+            transfer: None,
         }
     }
 
-    pub async fn sync_once(&mut self) -> Result<SyncResult, SyncStoreError> {
-        self.refresh_remote().await?;
-        self.scan_local().map_err(|e| SyncStoreError::Message(e.to_string()))?;
+    pub async fn sync_once(&mut self) -> Result<SyncResult, SyncPassError> {
+        self.refresh_remote().await.map_err(|source| SyncPassError {
+            step: SyncStep::Listing,
+            source,
+        })?;
+        self.scan_local().map_err(|err| SyncPassError {
+            step: SyncStep::Scanning,
+            source: scan_error(err),
+        })?;
         self.mark_missing_local();
         self.state.prune_tombstones(self.now);
         let ops = self.plan();
         if ops.is_empty() {
+            self.report_progress(0, 0);
             return Ok(SyncResult {
                 ops,
                 ..SyncResult::default()
             });
         }
-        self.apply(ops).await
+        self.apply(ops).await.map_err(|source| SyncPassError {
+            step: SyncStep::Applying,
+            source,
+        })
+    }
+
+    fn report_progress(&self, done: u32, total: u32) {
+        if let Some(progress) = &self.progress {
+            progress(done, total);
+        }
+    }
+
+    fn report_transfer(&self, event: SyncTransfer) {
+        if let Some(transfer) = &self.transfer {
+            transfer(event);
+        }
     }
 
     pub async fn refresh_remote(&mut self) -> Result<(), SyncStoreError> {
@@ -158,7 +220,9 @@ impl<'a> SyncEngine<'a> {
             let mut newest: Option<DateTime<Utc>> = None;
             let mut newest_key = String::new();
             for (path, info) in &live {
-                if let Some((rel, true)) = Some(self.local_path_for_remote(path)).filter(|(_, ours)| *ours)
+                let remote = remote_slash(path);
+                if let Some((rel, true)) =
+                    Some(self.local_path_for_remote(&remote)).filter(|(_, ours)| *ours)
                 {
                     let mut info = info.clone();
                     info.path = rel.clone();
@@ -189,7 +253,7 @@ impl<'a> SyncEngine<'a> {
                 .filter(|ev| !ev.deleted)
                 .filter_map(|ev| ev.info.as_ref())
                 .filter_map(|info| {
-                    let (rel, ours) = self.local_path_for_remote(&info.path);
+                    let (rel, ours) = self.local_path_for_remote(&remote_slash(&info.path));
                     ours.then_some(rel)
                 })
                 .collect();
@@ -224,7 +288,8 @@ impl<'a> SyncEngine<'a> {
                 }
                 continue;
             }
-            let Some(info) = ev.info else { continue };
+            let Some(mut info) = ev.info else { continue };
+            info.path = remote_slash(&info.path);
             let (rel, ours) = self.local_path_for_remote(&info.path);
             if !ev_path.is_empty() && (!ours || ev_path != rel) {
                 self.tombstone_remote_path(&ev_path, ev.updated_at);
@@ -269,11 +334,15 @@ impl<'a> SyncEngine<'a> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if dir == root {
+                    return Err(err);
+                }
                 if let Ok(rel) = dir.strip_prefix(root) {
                     self.skip_local(&slash_rel(&rel.to_string_lossy()));
                 }
                 return Ok(());
             }
+            Err(err) if dir == root => return Err(err),
             Err(err) => return Err(err),
         };
         for entry in entries {
@@ -839,12 +908,17 @@ impl<'a> SyncEngine<'a> {
             .collect();
         let pack_uploads = upload_paths.len() >= 2;
         let mut packed_done = false;
+        let total = ops.len() as u32;
+        let mut done = 0u32;
+        self.report_progress(0, total);
         for op in &ops {
             if pack_uploads && op.kind == OpKind::Upload && packed_done {
                 continue;
             }
             if self.uploads_paused && is_upload_op(op.kind) {
                 res.skipped += 1;
+                done = done.saturating_add(1);
+                self.report_progress(done, total);
                 continue;
             }
             if pack_uploads && op.kind == OpKind::Upload {
@@ -853,31 +927,98 @@ impl<'a> SyncEngine<'a> {
                 }
                 packed_done = true;
                 let uploaded_before = res.uploaded;
+                self.note_transfer_start_batch(&upload_paths);
                 if let Err(err) = self.do_upload_batch(&upload_paths, &mut res).await {
                     if err.is_payment_required() {
                         self.uploads_paused = true;
                         self.pause_reason = LOW_BALANCE_PAUSE.into();
                         let finished = res.uploaded.saturating_sub(uploaded_before);
                         res.skipped += (upload_paths.len() as u32).saturating_sub(finished);
+                        done = done.saturating_add(upload_paths.len() as u32);
+                        self.report_progress(done.min(total), total);
                         continue;
                     }
                     res.errors.push(err.to_string());
+                    res.failures.push("Some files couldn't be synced".into());
                 }
+                done = done.saturating_add(upload_paths.len() as u32);
+                self.report_progress(done.min(total), total);
                 continue;
             }
+            self.note_transfer_start(op);
             if let Err(err) = self.apply_op(op, &mut res).await {
                 if err.is_payment_required() {
                     self.uploads_paused = true;
                     self.pause_reason = LOW_BALANCE_PAUSE.into();
                     res.skipped += 1;
+                    done = done.saturating_add(1);
+                    self.report_progress(done, total);
                     continue;
                 }
                 res.errors.push(format!("{}: {err}", op.path));
+                res.failures.push(file_failure_line(&op.path));
+                self.note_transfer_finish(op, false, &err.to_string());
+            } else {
+                self.note_transfer_finish(op, true, "");
             }
+            done = done.saturating_add(1);
+            self.report_progress(done, total);
         }
         res.uploads_paused = self.uploads_paused;
         res.pause_reason = self.pause_reason.clone();
         Ok(res)
+    }
+
+    fn note_transfer_start(&self, op: &Op) {
+        if !matches!(op.kind, OpKind::Upload | OpKind::Download) {
+            return;
+        }
+        let local = self
+            .cfg
+            .local_path
+            .join(op.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        self.report_transfer(SyncTransfer {
+            path: op.path.clone(),
+            remote_path: self.remote_path(&op.path),
+            local_path: local,
+            upload: op.kind == OpKind::Upload,
+            size: op.size,
+            done: false,
+            ok: false,
+            error: String::new(),
+        });
+    }
+
+    fn note_transfer_start_batch(&self, paths: &[String]) {
+        for path in paths {
+            let size = self.local_file_for(path).map(|f| f.size).unwrap_or(0);
+            self.note_transfer_start(&Op {
+                kind: OpKind::Upload,
+                path: path.clone(),
+                extra: String::new(),
+                size,
+            });
+        }
+    }
+
+    fn note_transfer_finish(&self, op: &Op, ok: bool, error: &str) {
+        if !matches!(op.kind, OpKind::Upload | OpKind::Download) {
+            return;
+        }
+        let local = self
+            .cfg
+            .local_path
+            .join(op.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        self.report_transfer(SyncTransfer {
+            path: op.path.clone(),
+            remote_path: self.remote_path(&op.path),
+            local_path: local,
+            upload: op.kind == OpKind::Upload,
+            size: op.size,
+            done: true,
+            ok,
+            error: error.to_string(),
+        });
     }
 
     async fn apply_op(&mut self, op: &Op, res: &mut SyncResult) -> Result<(), SyncStoreError> {
@@ -933,6 +1074,7 @@ impl<'a> SyncEngine<'a> {
         for path in paths {
             let Some(lf) = self.local_file_for(path).cloned() else {
                 res.errors.push(format!("{path}: local file disappeared"));
+                res.failures.push(file_failure_line(path));
                 continue;
             };
             reqs.push(UploadRequest {
@@ -969,12 +1111,33 @@ impl<'a> SyncEngine<'a> {
                     ent.deleted_remote = false;
                     self.state.apply_remote_event(&path, &info);
                     res.uploaded += 1;
+                    self.note_transfer_finish(
+                        &Op {
+                            kind: OpKind::Upload,
+                            path: path.clone(),
+                            extra: String::new(),
+                            size: lf.size,
+                        },
+                        true,
+                        "",
+                    );
                 }
                 Err(err) => {
                     if err.is_payment_required() {
                         return Err(err);
                     }
                     res.errors.push(format!("{path}: {err}"));
+                    res.failures.push(file_failure_line(&path));
+                    self.note_transfer_finish(
+                        &Op {
+                            kind: OpKind::Upload,
+                            path: path.clone(),
+                            extra: String::new(),
+                            size: lf.size,
+                        },
+                        false,
+                        &err.to_string(),
+                    );
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
@@ -1057,7 +1220,13 @@ impl<'a> SyncEngine<'a> {
             machine: re.machine.clone(),
             updated: re.updated,
         };
-        let n = self.store.download(&info, &tmp).await?;
+        let n = match self.store.download(&info, &tmp).await {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         if dest.exists() {
             if let Some(lf) = self.local_file_for(p) {
                 if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
@@ -1067,7 +1236,10 @@ impl<'a> SyncEngine<'a> {
                 let _ = fs::remove_file(&dest);
             }
         }
-        fs::rename(&tmp, &dest).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(SyncStoreError::Message(e.to_string()));
+        }
         if let Some(mtime) = info.mtime {
             set_file_mtime(&dest, mtime);
         }
@@ -1385,8 +1557,8 @@ impl<'a> SyncEngine<'a> {
     }
 
     pub fn local_path_for_remote(&self, remote: &str) -> (String, bool) {
-        let prefix = self.cfg.remote_prefix.trim_matches('/');
-        let remote = remote.trim_matches('/');
+        let prefix = remote_slash(self.cfg.remote_prefix.trim_matches('/'));
+        let remote = remote_slash(remote.trim_matches('/'));
         if remote == prefix {
             return (String::new(), false);
         }
@@ -1647,6 +1819,25 @@ impl<'a> SyncEngine<'a> {
     }
 }
 
+fn scan_error(err: std::io::Error) -> SyncStoreError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        SyncStoreError::Message("Tessera doesn't have permission to read this folder.".into())
+    } else if err.kind() == std::io::ErrorKind::NotFound {
+        SyncStoreError::Message("That folder is no longer on this computer.".into())
+    } else {
+        SyncStoreError::Message("Couldn't read this folder. Try again.".into())
+    }
+}
+
+pub fn file_failure_line(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if name.is_empty() {
+        "A file couldn't be synced".into()
+    } else {
+        format!("{name} couldn't be synced")
+    }
+}
+
 fn is_upload_op(kind: OpKind) -> bool {
     matches!(
         kind,
@@ -1872,5 +2063,60 @@ mod engine_tests {
         assert_eq!(result.uploaded, 0);
         assert_eq!(result.skipped, 2);
         assert!(result.uploads_paused);
+    }
+
+    #[tokio::test]
+    async fn spaced_remote_folder_and_file_names_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("board notes.txt"), b"hello").unwrap();
+        let store = MemSyncStore::new();
+        store.put(
+            "Incorporation Docs/board notes.txt",
+            "hello",
+            "testhost",
+            Utc::now(),
+        );
+        let mut cfg = cfg_at(dir.path());
+        cfg.remote_prefix = "Incorporation Docs".into();
+        let mut engine = SyncEngine::new(cfg, SyncState::new("root"), &store, "testhost".into());
+        engine.refresh_remote().await.unwrap();
+        assert!(engine.state.remote.contains_key("board notes.txt"));
+        let result = engine.sync_once().await.unwrap();
+        assert!(result.errors.is_empty());
+        assert!(engine.state.entries.contains_key("board notes.txt"));
+    }
+
+    #[test]
+    fn unreadable_root_folder_returns_permission_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemSyncStore::new();
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = engine.scan_local().unwrap_err();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_callback_sees_each_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"aaaa").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"bbbb").unwrap();
+        let store = MemSyncStore::new();
+        let ticks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&ticks);
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.progress = Some(std::sync::Arc::new(move |done, total| {
+            seen.lock().unwrap().push((done, total));
+        }));
+        let result = engine.sync_once().await.unwrap();
+        assert_eq!(result.uploaded, 2);
+        let ticks = ticks.lock().unwrap().clone();
+        assert!(ticks.iter().any(|(_, total)| *total >= 2));
+        assert!(ticks.iter().any(|(done, total)| *done == *total && *total >= 2));
     }
 }

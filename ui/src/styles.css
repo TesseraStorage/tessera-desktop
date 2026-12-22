@@ -436,7 +436,7 @@ textarea { min-height: 64px; resize: vertical; }
 .icon-btn:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
 .tip {
   position: fixed;
-  z-index: 90;
+  z-index: 110;
   padding: 4px 8px;
   border-radius: 6px;
   background: var(--ink);
@@ -832,10 +832,10 @@ textarea { min-height: 64px; resize: vertical; }
 .pill.failed { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .bar { height: 3px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: 4px; }
 .bar i { display: block; height: 100%; background: var(--accent); }
-.menu-backdrop { position: fixed; inset: 0; z-index: 39; border: 0; background: transparent; padding: 0; }
+.menu-backdrop { position: fixed; inset: 0; z-index: 99; border: 0; background: transparent; padding: 0; }
 .menu {
   position: fixed;
-  z-index: 40;
+  z-index: 100;
   min-width: 188px;
   background: var(--raised);
   border: 1px solid var(--line);
@@ -1155,6 +1155,11 @@ kbd {
 .sync-card p, .sync-conflicts p { margin: 4px 0 0; }
 .sync-status { font-size: 13px; }
 .sync-status.warn { color: var(--warn-ink); }
+.sync-progress { margin-top: 8px; }
+.sync-failures { margin: 8px 0 0; padding: 0; }
+.sync-failures summary { cursor: pointer; color: var(--ink); }
+.sync-failures ul { margin: 6px 0 0; padding-left: 18px; }
+.sync-add-error { color: var(--warn-ink); margin: 8px 0 0; }
 .sync-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; flex: none; }
 .sync-actions .btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 @media (max-width: 720px) {

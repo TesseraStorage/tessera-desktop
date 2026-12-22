@@ -60,6 +60,7 @@ impl FolderWatch {
 }
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 
 pub fn upload_backoff(base: Duration, failures: u32) -> Duration {
     let mut wait = if base.is_zero() {
@@ -74,4 +75,30 @@ pub fn upload_backoff(base: Duration, failures: u32) -> Duration {
         }
     }
     wait
+}
+
+/// Wait after repeated sync failures: 30s, 1m, 2m, then 5m.
+pub fn failure_backoff(failures: u32, base: Duration) -> Duration {
+    let start = if base.is_zero() { POLL_INTERVAL } else { base };
+    match failures {
+        0 | 1 => start,
+        2 => start.saturating_mul(2).min(BACKOFF_MAX),
+        3 => start.saturating_mul(4).min(BACKOFF_MAX),
+        _ => BACKOFF_MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_failures_back_off_then_cap_at_five_minutes() {
+        assert_eq!(failure_backoff(0, POLL_INTERVAL), Duration::from_secs(30));
+        assert_eq!(failure_backoff(1, POLL_INTERVAL), Duration::from_secs(30));
+        assert_eq!(failure_backoff(2, POLL_INTERVAL), Duration::from_secs(60));
+        assert_eq!(failure_backoff(3, POLL_INTERVAL), Duration::from_secs(120));
+        assert_eq!(failure_backoff(4, POLL_INTERVAL), Duration::from_secs(300));
+        assert_eq!(failure_backoff(8, POLL_INTERVAL), Duration::from_secs(300));
+    }
 }

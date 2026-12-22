@@ -8,16 +8,17 @@ export interface DropPoint {
 }
 
 /**
- * Tauri labels every drag position as physical pixels. wry 0.58 does not:
- * macOS passes AppKit points and GTK passes widget pixels, both of which
- * match the page. Windows `ScreenToClient` on a DPI-aware window is physical.
+ * Drag positions arrive in physical pixels. Convert them to CSS pixels so a
+ * drop lands on the same folder on Retina Macs, scaled Linux displays, and
+ * Windows screens that are not at 100%.
  */
 export function dropClientPoint(
   position: DropPoint,
   devicePixelRatio: number,
   platform: DropPlatform,
 ): DropPoint {
-  const scale = platform === "windows" ? devicePixelRatio || 1 : 1;
+  void platform;
+  const scale = devicePixelRatio || 1;
   return { x: position.x / scale, y: position.y / scale };
 }
 

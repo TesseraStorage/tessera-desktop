@@ -99,7 +99,10 @@ fn macos_trash(abs: &Path) -> std::io::Result<()> {
 fn windows_trash(abs: &Path) -> std::io::Result<()> {
     // Recycle Bin via PowerShell keeps the implementation free of extra Win32
     // bindings. Failure falls through to the staging folder.
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",

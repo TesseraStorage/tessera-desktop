@@ -21,11 +21,12 @@ function tagged(folder: string) {
 }
 
 describe("file drops", () => {
-  it("keeps macOS and Linux positions in page pixels and scales Windows", () => {
+  it("scales physical drop positions to CSS pixels on every platform", () => {
     const position = { x: 400, y: 220 };
-    expect(dropClientPoint(position, 2, "macos")).toEqual(position);
-    expect(dropClientPoint(position, 2, "linux")).toEqual(position);
+    expect(dropClientPoint(position, 2, "macos")).toEqual({ x: 200, y: 110 });
+    expect(dropClientPoint(position, 2, "linux")).toEqual({ x: 200, y: 110 });
     expect(dropClientPoint(position, 2, "windows")).toEqual({ x: 200, y: 110 });
+    expect(dropClientPoint(position, 1, "macos")).toEqual(position);
     expect(dropPlatform("Mozilla/5.0 (Macintosh; Intel Mac OS X)")).toBe("macos");
     expect(dropPlatform("Mozilla/5.0 (Windows NT 10.0)")).toBe("windows");
     expect(dropPlatform("Mozilla/5.0 (X11; Linux x86_64)")).toBe("linux");

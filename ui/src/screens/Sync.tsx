@@ -23,10 +23,16 @@ function folderName(path: string): string {
 
 function statusLine(row: SyncRootStatus): string {
   if (row.paused || row.status === "Paused") return "Paused";
-  if (row.status === "Syncing" && row.total > 0) return `Syncing ${row.done} of ${row.total}`;
   if (row.status === "Syncing") return "Syncing";
   if (row.status === "Needs attention") return "Needs attention";
   return "Up to date";
+}
+
+function progressDetail(row: SyncRootStatus): string {
+  if (row.status === "Syncing" && row.total > 0) {
+    return `${row.done} of ${row.total} files`;
+  }
+  return row.detail;
 }
 
 export function SyncScreen({
@@ -45,7 +51,9 @@ export function SyncScreen({
   const [mode, setMode] = useState("two-way");
   const [ready, setReady] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [addError, setAddError] = useState("");
   const lowBalance = Boolean(account && !account.gate.can_upload);
+  const syncing = rows.some((row) => row.status === "Syncing");
 
   const refresh = useCallback(async () => {
     try {
@@ -64,15 +72,16 @@ export function SyncScreen({
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2000);
+    const timer = window.setInterval(() => void refresh(), syncing ? 500 : 2000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, syncing]);
 
   async function chooseFolder() {
     try {
       const picked = await invoke<string | null>("pick_sync_folder");
       if (!picked) return;
       setLocalPath(picked);
+      setAddError("");
       if (!remoteName) {
         const parts = picked.replace(/\\/g, "/").split("/").filter(Boolean);
         setRemoteName(parts[parts.length - 1] ?? "");
@@ -89,9 +98,10 @@ export function SyncScreen({
       setLocalPath("");
       setRemoteName("");
       setMode("two-way");
+      setAddError("");
       await refresh();
     } catch (err) {
-      onNotice(shown(err));
+      setAddError(shown(err));
     }
   }
 
@@ -123,7 +133,7 @@ export function SyncScreen({
           <h1>Sync</h1>
           <p className="lede">Keep a folder on this computer in step with a folder on Tessera.</p>
         </div>
-        <button className="btn primary" type="button" onClick={() => setAdding(true)}>
+        <button className="btn primary" type="button" onClick={() => { setAdding(true); setAddError(""); }}>
           Add a folder
         </button>
       </div>
@@ -139,13 +149,17 @@ export function SyncScreen({
         <div className="sync-empty">
           <FolderSync size={28} />
           <p>No folders are being kept in sync yet.</p>
-          <button className="btn primary" type="button" onClick={() => setAdding(true)}>
+          <button className="btn primary" type="button" onClick={() => { setAdding(true); setAddError(""); }}>
             Add a folder
           </button>
         </div>
       ) : (
         <ul className="sync-list">
-          {rows.map((row) => (
+          {rows.map((row) => {
+            const detail = progressDetail(row);
+            const failures = row.failures ?? [];
+            const pct = row.total > 0 ? Math.min(100, (row.done / row.total) * 100) : 0;
+            return (
             <li key={row.id} className="sync-card">
               <div className="sync-copy">
                 <strong>{folderName(row.local_path)}</strong>
@@ -157,10 +171,25 @@ export function SyncScreen({
                 <p className="lede">
                   {modeLabel(row.mode)} with {row.remote_name}
                 </p>
-                <p className={`sync-status${row.status === "Needs attention" ? " warn" : ""}`}>
+                <p className={`sync-status${row.status === "Needs attention" ? " warn" : ""}`} role="status">
                   {statusLine(row)}
-                  {row.detail && row.detail !== statusLine(row) ? ` · ${row.detail}` : ""}
+                  {detail && detail !== statusLine(row) ? ` · ${detail}` : ""}
                 </p>
+                {row.status === "Syncing" && row.total > 0 && (
+                  <div className="bar sync-progress" aria-hidden="true">
+                    <i style={{ width: `${pct}%` }} />
+                  </div>
+                )}
+                {failures.length > 0 && (
+                  <details className="sync-failures">
+                    <summary>See which files need attention</summary>
+                    <ul>
+                      {failures.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
               <div className="sync-actions">
                 <button
@@ -192,7 +221,8 @@ export function SyncScreen({
                 </button>
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       {conflicts.length > 0 && (
@@ -270,6 +300,7 @@ export function SyncScreen({
               Two-way sync keeps both sides the same. Backup only sends files to Tessera. Download
               only brings files onto this computer.
             </p>
+            {addError && <p className="sync-add-error" role="alert">{addError}</p>}
             <div className="actions">
               <button className="btn primary" type="submit" disabled={!localPath || !remoteName.trim()}>
                 Start syncing

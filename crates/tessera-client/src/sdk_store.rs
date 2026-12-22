@@ -170,7 +170,7 @@ impl SdkStore {
                     continue;
                 };
                 let path = match metadata::decode_metadata(&object.metadata) {
-                    Ok(meta) if !meta.path.is_empty() => meta.path,
+                    Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
                     _ => continue,
                 };
                 let record = record_from_parts(id.clone(), &path, object, event.updated_at);
@@ -546,7 +546,7 @@ impl ObjectStore for SdkStore {
                     continue;
                 };
                 let path = match metadata::decode_metadata(&object.metadata) {
-                    Ok(meta) if !meta.path.is_empty() => meta.path,
+                    Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
                     _ => continue,
                 };
                 let meta = metadata::decode_metadata(&object.metadata).ok();
