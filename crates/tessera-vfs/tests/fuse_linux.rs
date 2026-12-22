@@ -16,8 +16,13 @@ fn fuse_available() -> bool {
         .is_ok()
 }
 
+// Mount one test at a time. When the two tests mounted in parallel on CI,
+// one of them failed with "Transport endpoint is not connected".
+static MOUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn fuse_flush_does_not_block_write_after_dup_close() {
+    let _guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !fuse_available() {
         eprintln!("skip: no /dev/fuse");
         return;
@@ -75,6 +80,7 @@ fn fuse_flush_does_not_block_write_after_dup_close() {
 
 #[test]
 fn fuse_setattr_truncate_overwrite() {
+    let _guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !fuse_available() {
         eprintln!("skip: no /dev/fuse");
         return;
