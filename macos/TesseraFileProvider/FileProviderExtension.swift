@@ -291,7 +291,7 @@ final class DriveClient {
             if let entry = Self.entry(from: reply["entry"] as? [String: Any]) {
                 done(entry.path, nil)
             } else {
-                done(raw, nil)
+                done("", NSFileProviderError(.noSuchItem))
             }
         }
     }
@@ -427,6 +427,9 @@ final class DriveClient {
 
     static func mapError(_ detail: String) -> Error {
         let lower = detail.lowercased()
+        if lower.contains("sync anchor expired") {
+            return NSFileProviderError(.syncAnchorExpired)
+        }
         if lower.contains("no such file") || lower.contains("not found") {
             return NSFileProviderError(.noSuchItem)
         }

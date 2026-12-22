@@ -73,12 +73,14 @@ if wantsURL {
 }
 
 if wantsSignal {
-    NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { error in
-        if let error {
-            logError(error)
+    let ok = waitFor { done in
+        guard let manager = NSFileProviderManager(for: domain) else {
+            done(NSError(domain: "TesseraDrive", code: 1, userInfo: [NSLocalizedDescriptionKey: "The Finder drive is not available."]))
+            return
         }
+        manager.signalEnumerator(for: .workingSet, completionHandler: done)
     }
-    exit(0)
+    exit(ok ? 0 : 1)
 }
 
 let ok: Bool

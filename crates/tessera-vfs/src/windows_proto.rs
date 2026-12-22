@@ -15,6 +15,28 @@ pub struct PlaceholderSpec {
     pub path: String,
     pub dir: bool,
     pub size: i64,
+    pub object_id: String,
+    pub sha256: String,
+}
+
+pub fn placeholder_identity(spec: &PlaceholderSpec) -> String {
+    if spec.object_id.is_empty() {
+        spec.path.clone()
+    } else if spec.sha256.is_empty() {
+        spec.object_id.clone()
+    } else {
+        format!("{}:{}", spec.object_id, spec.sha256)
+    }
+}
+
+pub fn identity_is_stale(local_identity: Option<&str>, spec: &PlaceholderSpec) -> bool {
+    let Some(local) = local_identity.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if local == spec.path {
+        return false;
+    }
+    local != placeholder_identity(spec)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,11 +148,89 @@ pub fn reconcile_local_entry(
     }
 }
 
+/// Same-size remote replacements still need a refresh when the stored
+/// object identity or content hash changed.
+pub fn remote_content_changed(
+    local_size: Option<i64>,
+    remote_size: Option<i64>,
+    local_id: Option<&str>,
+    remote_id: Option<&str>,
+    local_sha: Option<&str>,
+    remote_sha: Option<&str>,
+) -> bool {
+    if local_size != remote_size {
+        return true;
+    }
+    match (local_id, remote_id) {
+        (Some(local), Some(remote))
+            if !local.is_empty() && !remote.is_empty() && local != remote =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    matches!(
+        (local_sha, remote_sha),
+        (Some(local), Some(remote)) if !local.is_empty() && !remote.is_empty() && local != remote
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_local_entry_with_identity(
+    local_name: &str,
+    remote_names: &[String],
+    is_placeholder: bool,
+    in_sync: Option<bool>,
+    local_size: Option<i64>,
+    remote_size: Option<i64>,
+    local_id: Option<&str>,
+    remote_id: Option<&str>,
+    local_sha: Option<&str>,
+    remote_sha: Option<&str>,
+) -> RemoteReconcile {
+    let base = reconcile_local_entry(
+        local_name,
+        remote_names,
+        is_placeholder,
+        in_sync,
+        local_size,
+        remote_size,
+    );
+    if base == RemoteReconcile::Leave
+        && is_placeholder
+        && remote_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(local_name))
+        && remote_content_changed(
+            local_size,
+            remote_size,
+            local_id,
+            remote_id,
+            local_sha,
+            remote_sha,
+        )
+    {
+        RemoteReconcile::Update
+    } else {
+        base
+    }
+}
+
+pub fn folder_delete_is_safe(descendant_dirty: &[bool]) -> bool {
+    descendant_dirty.iter().all(|dirty| !*dirty)
+}
+
+pub fn local_write_still_settling(mtime_age_ms: u64, exclusively_locked: bool) -> bool {
+    exclusively_locked || mtime_age_ms < 2_000
+}
+
 pub fn case_collision_names(names: &[String]) -> Vec<(String, String)> {
     let mut seen: Vec<String> = Vec::new();
     let mut collisions = Vec::new();
     for name in names {
-        if let Some(kept) = seen.iter().find(|other| other.eq_ignore_ascii_case(name) && *other != name)
+        if let Some(kept) = seen
+            .iter()
+            .find(|other| other.eq_ignore_ascii_case(name) && *other != name)
         {
             collisions.push((kept.clone(), name.clone()));
         } else {
@@ -425,13 +525,7 @@ mod tests {
             Some(16),
             Some(12)
         ));
-        assert!(!close_needs_byte_compare(
-            false,
-            None,
-            None,
-            Some(8),
-            None
-        ));
+        assert!(!close_needs_byte_compare(false, None, None, Some(8), None));
     }
 
     #[test]
@@ -459,11 +553,32 @@ mod tests {
             ),
             RemoteReconcile::Update
         );
+        assert_eq!(
+            reconcile_local_entry_with_identity(
+                "doc.txt",
+                &["doc.txt".into()],
+                true,
+                Some(true),
+                Some(3),
+                Some(3),
+                Some("old-id"),
+                Some("new-id"),
+                Some("aaa"),
+                Some("bbb"),
+            ),
+            RemoteReconcile::Update
+        );
+        assert!(!folder_delete_is_safe(&[false, true]));
+        assert!(folder_delete_is_safe(&[false, false]));
+        assert!(local_write_still_settling(500, false));
+        assert!(local_write_still_settling(5_000, true));
+        assert!(!local_write_still_settling(5_000, false));
     }
 
     #[test]
     fn case_only_names_are_reported_as_collisions() {
-        let hits = case_collision_names(&["Readme.txt".into(), "README.txt".into(), "a.txt".into()]);
+        let hits =
+            case_collision_names(&["Readme.txt".into(), "README.txt".into(), "a.txt".into()]);
         assert_eq!(hits, vec![("Readme.txt".into(), "README.txt".into())]);
     }
 
@@ -493,12 +608,16 @@ mod tests {
                 path: "old.txt".into(),
                 dir: false,
                 size: 3,
+                object_id: "old".into(),
+                sha256: "aaa".into(),
             },
             PlaceholderSpec {
                 name: "new.txt".into(),
                 path: "new.txt".into(),
                 dir: false,
                 size: 4,
+                object_id: "new".into(),
+                sha256: "bbb".into(),
             },
         ];
         let missing = missing_placeholders(&remote, &["old.txt".into()]);

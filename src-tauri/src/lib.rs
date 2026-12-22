@@ -31,8 +31,8 @@ use tessera_model::{
     gate_from_account, BulkProgress, Database, Engine, EngineError, ObjectKind, ObjectRecord,
     Session, StreamServer, SyncSupervisor, TransferGate,
 };
-use tessera_vfs::{CatalogStore, DrivePhase, DriveSupervisor};
 use tessera_storage::generate_recovery_phrase;
+use tessera_vfs::{CatalogStore, DrivePhase, DriveSupervisor};
 use tokio_util::sync::CancellationToken;
 
 mod updates;
@@ -405,10 +405,15 @@ impl Desktop {
             engine.stop();
             return Err("Sign in again.".into());
         }
-        if let Ok(Some(previous)) = self.db.meta("account_id") {
-            if previous != saved.account_id {
-                let _ = self.db.clear_user_data();
-            }
+        let previous = self.db.meta("account_id").ok().flatten();
+        let has_local = self
+            .db
+            .objects()
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false)
+            || self.db.sync_root_count().unwrap_or(0) > 0;
+        if should_clear_local_account_data(previous.as_deref(), &saved.account_id, has_local) {
+            let _ = self.db.clear_user_data();
         }
         let _ = self.db.set_meta("account_id", &saved.account_id);
         engine.start();
@@ -459,8 +464,13 @@ impl Desktop {
             _ => String::new(),
         };
         let flush = self.drive.disable();
-        let notice = if let Err(err) = flush {
-            tessera_model::log_line(&format!("Drive could not finish saving before sign-out: {err}"));
+        let leftover = self.drive.staging_has_unsynced();
+        let notice = if flush.is_err() || leftover {
+            if let Err(err) = flush {
+                tessera_model::log_line(&format!(
+                    "Drive could not finish saving before sign-out: {err}"
+                ));
+            }
             let _ = self.drive.preserve_unsynced(&account_id);
             self.drive.wipe_cache_only();
             Some("Some Drive files could not be saved before sign-out. Those files were kept on this computer.".into())
@@ -488,7 +498,10 @@ impl Desktop {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.name_replaced.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.pending_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .pending_signup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -537,6 +550,10 @@ fn begin_signup(state: State<Desktop>) -> Result<PhaseDto, String> {
 
 #[tauri::command]
 fn cancel_signup(state: State<Desktop>) -> Result<PhaseDto, String> {
+    *state
+        .pending_signup
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     state
         .session
         .lock()
@@ -564,6 +581,10 @@ async fn confirm_signup(
     if let Some(saved) = pending {
         let deadline = AuthDeadline::login();
         state.attach(&saved, &deadline).await?;
+        *state
+            .pending_signup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         return Ok(state.phase());
     }
     let phrase = state
@@ -646,7 +667,11 @@ async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
     let epoch = state.session_epoch.load(Ordering::SeqCst);
     state.restore_if_needed().await?;
     if state.session_epoch.load(Ordering::SeqCst) != epoch
-        && state.engine.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
     {
         return Err("Sign in to see your account.".into());
     }
@@ -720,10 +745,12 @@ struct OptimizePreviewDto {
 async fn optimize_preview(state: State<'_, Desktop>) -> Result<OptimizePreviewDto, String> {
     state.restore_if_needed().await?;
     let store = desktop_store(&state).ok_or_else(|| "Sign in to optimize storage.".to_string())?;
-    let layouts = store.list_layouts().await.map_err(|_| {
-        "Couldn't check your stored files. Try again.".to_string()
-    })?;
-    let plan = tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
+    let layouts = store
+        .list_layouts()
+        .await
+        .map_err(|_| "Couldn't check your stored files. Try again.".to_string())?;
+    let plan =
+        tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
     let billing = state
         .billing
         .lock()
@@ -742,7 +769,11 @@ async fn optimize_preview(state: State<'_, Desktop>) -> Result<OptimizePreviewDt
         .unwrap_or(0.0);
     let gate = gate_from_account(&account);
     let funded = plan.nothing_to_do
-        || tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload);
+        || tessera_model::uploads_allowed_for_optimize(
+            balance,
+            plan.cost_one_off_usd,
+            gate.can_upload,
+        );
     Ok(OptimizePreviewDto {
         nothing_to_do: plan.nothing_to_do,
         message: if plan.nothing_to_do {
@@ -751,7 +782,11 @@ async fn optimize_preview(state: State<'_, Desktop>) -> Result<OptimizePreviewDt
             String::new()
         },
         stored_now,
-        stored_after: if plan.nothing_to_do { stored_now } else { stored_after },
+        stored_after: if plan.nothing_to_do {
+            stored_now
+        } else {
+            stored_after
+        },
         saved_bytes: plan.saved_bytes,
         cost_usd: plan.cost_one_off_usd,
         monthly_usd: plan.savings_per_month_usd,
@@ -807,10 +842,12 @@ async fn optimize_run_inner(
     cancel: &CancellationToken,
 ) -> Result<OptimizePreviewDto, String> {
     let store = desktop_store(state).ok_or_else(|| "Sign in to optimize storage.".to_string())?;
-    let layouts = store.list_layouts().await.map_err(|_| {
-        "Couldn't check your stored files. Try again.".to_string()
-    })?;
-    let plan = tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
+    let layouts = store
+        .list_layouts()
+        .await
+        .map_err(|_| "Couldn't check your stored files. Try again.".to_string())?;
+    let plan =
+        tessera_model::build_optimize_plan(&layouts, tessera_model::OptimizeRates::default());
     if plan.nothing_to_do {
         return Ok(OptimizePreviewDto {
             nothing_to_do: true,
@@ -840,7 +877,8 @@ async fn optimize_run_inner(
         })
         .unwrap_or(0.0);
     let gate = gate_from_account(&account);
-    if !tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload) {
+    if !tessera_model::uploads_allowed_for_optimize(balance, plan.cost_one_off_usd, gate.can_upload)
+    {
         return Err("Add funds before optimizing storage.".into());
     }
     let epoch = state.session_epoch.load(Ordering::SeqCst);
@@ -1902,7 +1940,11 @@ fn settings_get(state: State<Desktop>) -> Settings {
 }
 
 #[tauri::command]
-fn settings_set(app: AppHandle, state: State<Desktop>, settings: Settings) -> Result<Settings, String> {
+fn settings_set(
+    app: AppHandle,
+    state: State<Desktop>,
+    settings: Settings,
+) -> Result<Settings, String> {
     fs::write(
         state.root.join("settings.json"),
         serde_json::to_vec_pretty(&settings).map_err(ui_err)?,
@@ -2033,14 +2075,25 @@ fn drive_dto(status: tessera_vfs::DriveStatus, paused: bool) -> DriveStatusDto {
     }
 }
 
+/// Clear the local catalog when the signed-in account is not the previous owner.
+/// A missing owner after an upgrade is treated as unknown if files or sync folders remain.
+pub(crate) fn should_clear_local_account_data(
+    previous: Option<&str>,
+    next: &str,
+    has_local_data: bool,
+) -> bool {
+    match previous {
+        Some(id) => id != next,
+        None => has_local_data,
+    }
+}
+
 fn drive_plain(err: tessera_vfs::VfsError) -> String {
     match err {
         tessera_vfs::VfsError::LowBalance => {
             "You can still open files. Saving changes waits until you add funds.".into()
         }
-        tessera_vfs::VfsError::ReadOnly => {
-            "Tessera Drive is read-only right now.".into()
-        }
+        tessera_vfs::VfsError::ReadOnly => "Tessera Drive is read-only right now.".into(),
         tessera_vfs::VfsError::Message(text) if plain_drive_message(&text) => text,
         _ => "Couldn't update Tessera Drive. Try again.".into(),
     }
@@ -2534,6 +2587,27 @@ fn install_shutdown_signals() {
 }
 
 #[cfg(test)]
+mod account_isolation_tests {
+    use super::should_clear_local_account_data;
+
+    #[test]
+    fn unknown_owner_with_local_files_is_cleared_on_sign_in() {
+        assert!(should_clear_local_account_data(None, "acct-b", true));
+        assert!(!should_clear_local_account_data(None, "acct-b", false));
+        assert!(should_clear_local_account_data(
+            Some("acct-a"),
+            "acct-b",
+            true
+        ));
+        assert!(!should_clear_local_account_data(
+            Some("acct-a"),
+            "acct-a",
+            true
+        ));
+    }
+}
+
+#[cfg(test)]
 mod username_tests {
     use super::cached_username;
 
@@ -2553,10 +2627,7 @@ mod drive_plain_tests {
     #[test]
     fn missing_linux_fuse_reaches_the_window() {
         let message = "This computer needs the Linux drive helper before Tessera Drive can appear in Files. Files, Sync, Trash, Account, and Optimize storage still work.";
-        assert_eq!(
-            drive_plain(VfsError::Message(message.into())),
-            message
-        );
+        assert_eq!(drive_plain(VfsError::Message(message.into())), message);
     }
 
     #[test]

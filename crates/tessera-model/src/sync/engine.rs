@@ -1305,7 +1305,25 @@ impl<'a> SyncEngine<'a> {
         if dest.exists() {
             if let Some(lf) = self.local_file_for(p) {
                 if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
-                    let _ = move_local_to_trash(&dest, &self.cfg.local_path);
+                    if move_local_to_trash(&dest, &self.cfg.local_path).is_err() {
+                        let copy = self.unique_conflict_path(p, &conflict_name(p, &self.machine, self.now));
+                        let copy_abs = self
+                            .cfg
+                            .local_path
+                            .join(copy.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if let Some(parent) = copy_abs.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                        }
+                        fs::rename(&dest, &copy_abs)
+                            .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                        self.state.note_conflict(p, &copy);
+                    }
+                    if dest.exists() {
+                        return Err(SyncStoreError::Message(
+                            "could not keep the local copy before updating this file".into(),
+                        ));
+                    }
                 }
             } else {
                 // The scan skipped this file. Keep the local bytes beside the download.

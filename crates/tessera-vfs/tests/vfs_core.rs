@@ -31,7 +31,12 @@ fn directory_tree_hides_reserved_prefixes() {
     store.put(".tessera-thumbs/x.jpg", "thumb");
     store.put(".tessera-folders/v1/empty", "");
     let (_dir, vfs) = open_fs(store);
-    let names: Vec<String> = vfs.readdir("").unwrap().into_iter().map(|e| e.name).collect();
+    let names: Vec<String> = vfs
+        .readdir("")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
     assert!(names.contains(&"docs".into()));
     assert!(names.contains(&"empty".into()));
     assert!(names.iter().all(|n| !n.starts_with(".tessera-")));
@@ -52,13 +57,17 @@ fn ranged_read_and_lru_cache() {
     let payload = "abcdefghij".repeat(300);
     store.put("video.bin", &payload);
     let (_dir, vfs) = open_fs(store);
-    let mut handle = vfs.open_handle("video.bin", OpenFlags::read_only()).unwrap();
+    let mut handle = vfs
+        .open_handle("video.bin", OpenFlags::read_only())
+        .unwrap();
     let mut buf = [0u8; 20];
     handle.read_at(&mut buf, 1000).unwrap();
     assert_eq!(&buf, &payload.as_bytes()[1000..1020]);
     handle.close().unwrap();
     for off in (0..3000).step_by(500) {
-        let mut h = vfs.open_handle("video.bin", OpenFlags::read_only()).unwrap();
+        let mut h = vfs
+            .open_handle("video.bin", OpenFlags::read_only())
+            .unwrap();
         let mut tmp = [0u8; 10];
         let _ = h.read_at(&mut tmp, off);
         h.close().unwrap();
@@ -222,7 +231,10 @@ fn write_uploads_while_mounted_without_close() {
     while store.content("live.txt").is_none() && start.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(store.content("live.txt").as_deref(), Some(&b"still-mounted"[..]));
+    assert_eq!(
+        store.content("live.txt").as_deref(),
+        Some(&b"still-mounted"[..])
+    );
 }
 
 #[test]
@@ -405,9 +417,97 @@ fn catalog_cursor_advances_when_files_change() {
     let before = vfs.catalog_cursor();
     vfs.write_file("b.txt", b"two").unwrap();
     assert!(vfs.catalog_cursor() > before);
-    let (cursor, updated, _) = vfs.changes_since(before);
-    assert!(cursor >= vfs.catalog_cursor() || cursor > before);
-    assert!(updated.iter().any(|info| info.path == "b.txt") || vfs.stat("b.txt").is_ok());
+    let changes = vfs.changes_since(before);
+    assert!(!changes.expired);
+    assert!(changes.cursor >= vfs.catalog_cursor() || changes.cursor > before);
+    assert!(changes.updated.iter().any(|info| info.path == "b.txt") || vfs.stat("b.txt").is_ok());
+}
+
+#[test]
+fn remote_delete_reports_the_same_item_identifier_as_listing() {
+    let store = Arc::new(MemStore::new());
+    let obj = store.put("docs/a.txt", "hello");
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    let before = vfs.catalog_cursor();
+    store.remove("docs/a.txt");
+    vfs.reload().unwrap();
+    let changes = vfs.changes_since(before);
+    assert!(!changes.expired);
+    let listed_id = tessera_vfs::macos_proto::item_identifier(&obj.id, "docs/a.txt", false);
+    assert!(
+        changes.deleted.iter().any(|id| id == &listed_id),
+        "deleted ids {:?}, expected {listed_id}",
+        changes.deleted
+    );
+    assert!(
+        changes.deleted.iter().all(|id| id != "docs/a.txt"),
+        "deleted items must use item identifiers, not paths: {:?}",
+        changes.deleted
+    );
+}
+
+#[test]
+fn same_size_remote_edit_is_reported_as_an_update() {
+    let store = Arc::new(MemStore::new());
+    store.put("note.txt", "aaaa");
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    let before = vfs.catalog_cursor();
+    store.put("note.txt", "bbbb");
+    vfs.reload().unwrap();
+    let changes = vfs.changes_since(before);
+    assert!(
+        changes.updated.iter().any(|info| info.path == "note.txt"),
+        "same-size remote edits must still show up: {:?}",
+        changes.updated
+    );
+}
+
+#[test]
+fn folder_add_and_delete_are_reported() {
+    let store = Arc::new(MemStore::new());
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    let before = vfs.catalog_cursor();
+    vfs.mkdir("photos").unwrap();
+    let added = vfs.changes_since(before);
+    assert!(
+        added
+            .updated
+            .iter()
+            .any(|info| info.path == "photos" && info.dir),
+        "folder additions must be reported: {:?}",
+        added.updated
+    );
+    let mid = added.cursor;
+    vfs.remove("photos").unwrap();
+    let removed = vfs.changes_since(mid);
+    let folder_id = tessera_vfs::macos_proto::item_identifier("", "photos", true);
+    assert!(
+        removed.deleted.iter().any(|id| id == &folder_id),
+        "folder deletions must use the folder identifier, got {:?}",
+        removed.deleted
+    );
+}
+
+#[test]
+fn an_older_change_cursor_still_sees_later_deletes() {
+    let store = Arc::new(MemStore::new());
+    store.put("keep.txt", "one");
+    store.put("gone.txt", "two");
+    let (_dir, vfs) = open_fs(Arc::clone(&store));
+    let older = vfs.catalog_cursor();
+    vfs.write_file("keep.txt", b"changed").unwrap();
+    let newer = vfs.catalog_cursor();
+    store.remove("gone.txt");
+    vfs.reload().unwrap();
+    let _ = vfs.changes_since(newer);
+    let replay = vfs.changes_since(older);
+    assert!(!replay.expired);
+    assert!(
+        replay.deleted.iter().any(|id| id.len() == 64),
+        "an older cursor must not lose deletes after a newer enumerator ran: {:?}",
+        replay.deleted
+    );
+    assert!(vfs.stat("gone.txt").is_err());
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -417,7 +517,12 @@ fn case_only_remote_files_are_both_kept() {
     store.put("Readme.txt", "one");
     store.put("README.txt", "two");
     let (_dir, vfs) = open_fs(store);
-    let names: Vec<String> = vfs.readdir("").unwrap().into_iter().map(|e| e.name).collect();
+    let names: Vec<String> = vfs
+        .readdir("")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
     assert!(names.iter().any(|n| n == "Readme.txt" || n == "README.txt"));
     assert!(
         names.iter().any(|n| n.to_lowercase().contains("conflict")),
