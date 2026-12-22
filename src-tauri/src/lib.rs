@@ -56,6 +56,8 @@ struct Desktop {
     optimize_running: Mutex<bool>,
     optimize_cancel: Mutex<Option<CancellationToken>>,
     session_epoch: AtomicU64,
+    session_lock: tokio::sync::Mutex<()>,
+    pending_signup: Mutex<Option<SavedSession>>,
 }
 
 #[derive(Serialize)]
@@ -232,6 +234,8 @@ impl Desktop {
             optimize_running: Mutex::new(false),
             optimize_cancel: Mutex::new(None),
             session_epoch: AtomicU64::new(0),
+            session_lock: tokio::sync::Mutex::new(()),
+            pending_signup: Mutex::new(None),
         })
     }
 
@@ -321,6 +325,7 @@ impl Desktop {
     }
 
     async fn restore_if_needed(&self) -> Result<(), String> {
+        let _guard = self.session_lock.lock().await;
         if self
             .engine
             .lock()
@@ -336,6 +341,7 @@ impl Desktop {
     }
 
     async fn attach(&self, saved: &SavedSession, deadline: &AuthDeadline) -> Result<(), String> {
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
         self.billing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -393,6 +399,16 @@ impl Desktop {
                 }
             }
         });
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            engine.stop();
+            return Err("Sign in again.".into());
+        }
+        if let Ok(Some(previous)) = self.db.meta("account_id") {
+            if previous != saved.account_id {
+                let _ = self.db.clear_user_data();
+            }
+        }
+        let _ = self.db.set_meta("account_id", &saved.account_id);
         engine.start();
         // The file list can be large. Show the window from the catalog already
         // on disk, and catch up in the background.
@@ -410,9 +426,16 @@ impl Desktop {
         );
         self.drive.set_store(Arc::new(catalog));
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
-        *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+        *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&engine));
         *self.display_name.lock().unwrap_or_else(|e| e.into_inner()) = saved.display_name.clone();
         *self.name_replaced.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            self.sync.stop();
+            self.sync.detach_store();
+            engine.stop();
+            *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err("Sign in again.".into());
+        }
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -445,14 +468,13 @@ impl Desktop {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.name_replaced.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.pending_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .logout();
-        let _ = self.db.clear_user_data();
         let _ = fs::remove_dir_all(self.root.join("cache"));
         let _ = fs::create_dir_all(self.root.join("cache"));
-        let _ = fs::remove_file(self.root.join("settings.json"));
     }
 
     fn shutdown_background(&self) {
@@ -512,6 +534,17 @@ async fn confirm_signup(
         let mut session = state.session.lock().unwrap_or_else(|e| e.into_inner());
         session.confirm(&typed).map_err(ui_err)?;
     }
+    let _guard = state.session_lock.lock().await;
+    let pending = state
+        .pending_signup
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(saved) = pending {
+        let deadline = AuthDeadline::login();
+        state.attach(&saved, &deadline).await?;
+        return Ok(state.phase());
+    }
     let phrase = state
         .session
         .lock()
@@ -532,16 +565,25 @@ async fn confirm_signup(
         app_key: secrets.app_key,
         display_name: name.trim().to_string(),
     };
+    *state
+        .pending_signup
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(saved.clone());
     let notice = match save_keychain_within(KEYCHAIN_LOAD_TIMEOUT, &saved).await {
         Ok(()) => None,
         Err(_) => Some(KEYCHAIN_SAVE_FAILED.to_string()),
     };
     state.attach(&saved, &deadline).await?;
+    *state
+        .pending_signup
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     Ok(state.phase_noting(notice))
 }
 
 #[tauri::command]
 async fn login(state: State<'_, Desktop>, phrase: String) -> Result<PhaseDto, String> {
+    let _guard = state.session_lock.lock().await;
     let deadline = AuthDeadline::login();
     let mut billing = BillingClient::from_env();
     billing.bind_deadline(deadline.clone());
@@ -569,14 +611,21 @@ async fn login(state: State<'_, Desktop>, phrase: String) -> Result<PhaseDto, St
 
 #[tauri::command]
 async fn logout(state: State<'_, Desktop>) -> Result<PhaseDto, String> {
-    state.logout_local();
+    let _guard = state.session_lock.lock().await;
     let _ = clear_keychain_within(KEYCHAIN_LOAD_TIMEOUT).await;
+    state.logout_local();
     Ok(state.phase())
 }
 
 #[tauri::command]
 async fn account(state: State<'_, Desktop>) -> Result<AccountDto, String> {
+    let epoch = state.session_epoch.load(Ordering::SeqCst);
     state.restore_if_needed().await?;
+    if state.session_epoch.load(Ordering::SeqCst) != epoch
+        && state.engine.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    {
+        return Err("Sign in to see your account.".into());
+    }
     let billing = state
         .billing
         .lock()
@@ -1180,6 +1229,9 @@ fn transfers(state: State<Desktop>) -> Result<Vec<JobDto>, String> {
 
 #[tauri::command]
 fn transfer_action(state: State<Desktop>, id: String, action: String) -> Result<(), String> {
+    if id.starts_with("sync-") && action != "dismiss" && action != "clear" {
+        return Err("This transfer is part of folder sync. Use Sync to pause or try again.".into());
+    }
     let engine = state.engine()?;
     match action.as_str() {
         "pause" => engine.pause(&id),
@@ -1990,8 +2042,12 @@ fn plain_drive_message(text: &str) -> bool {
 }
 
 #[tauri::command]
-fn drive_status(state: State<Desktop>) -> Result<DriveStatusDto, String> {
-    Ok(drive_dto(state.drive.status(), false))
+async fn drive_status(state: State<'_, Desktop>) -> Result<DriveStatusDto, String> {
+    let drive = Arc::clone(&state.drive);
+    let status = tauri::async_runtime::spawn_blocking(move || drive.status())
+        .await
+        .map_err(|_| "Couldn't read Tessera Drive. Try again.".to_string())?;
+    Ok(drive_dto(status, false))
 }
 
 #[tauri::command]
@@ -2022,9 +2078,16 @@ fn drive_set_cache_limit(state: State<Desktop>, bytes: u64) -> Result<DriveStatu
 }
 
 #[tauri::command]
-fn drive_clear_cache(state: State<Desktop>) -> Result<DriveStatusDto, String> {
-    state.drive.clear_cache().map_err(drive_plain)?;
-    Ok(drive_dto(state.drive.status(), false))
+async fn drive_clear_cache(state: State<'_, Desktop>) -> Result<DriveStatusDto, String> {
+    let drive = Arc::clone(&state.drive);
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        drive.clear_cache()?;
+        Ok::<_, tessera_vfs::VfsError>(drive.status())
+    })
+    .await
+    .map_err(|_| "Couldn't update Tessera Drive. Try again.".to_string())?
+    .map_err(drive_plain)?;
+    Ok(drive_dto(status, false))
 }
 
 #[tauri::command]

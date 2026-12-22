@@ -16,5 +16,8 @@ describe("move collision copy", () => {
       "That file isn't on this computer anymore.",
     );
     expect(plainTransferError("No such file or directory (os error 2)")).not.toContain("os error");
+    expect(plainTransferError("Permission denied (os error 13)")).toBe(
+      "Tessera doesn't have permission to use that file. Check the folder permission and try again.",
+    );
   });
 });

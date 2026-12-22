@@ -28,10 +28,12 @@ export function collisionBody(conflicts: MoveConflict[], dest: string): string {
 /** A transfer failure the window can show. System errors stay out. */
 export function plainTransferError(error: string): string {
   const lower = error.toLowerCase();
+  if (lower.includes("permission denied") || lower.includes("os error 13") || lower.includes("access is denied")) {
+    return "Tessera doesn't have permission to use that file. Check the folder permission and try again.";
+  }
   if (
     lower.includes("os error") ||
     lower.includes("no such file") ||
-    lower.includes("permission denied") ||
     lower.includes("cannot find the file")
   ) {
     return "That file isn't on this computer anymore.";

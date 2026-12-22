@@ -115,6 +115,7 @@ impl std::fmt::Display for SyncPassError {
 
 pub type ProgressFn = std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>;
 pub type TransferFn = std::sync::Arc<dyn Fn(SyncTransfer) + Send + Sync>;
+pub type ListedFn = std::sync::Arc<dyn Fn(&SyncState) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct SyncTransfer {
@@ -154,6 +155,8 @@ pub struct SyncEngine<'a> {
     pause_reason: String,
     pub progress: Option<ProgressFn>,
     pub transfer: Option<TransferFn>,
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub on_listed: Option<ListedFn>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -174,14 +177,29 @@ impl<'a> SyncEngine<'a> {
             pause_reason: String::new(),
             progress: None,
             transfer: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            on_listed: None,
         }
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
     pub async fn sync_once(&mut self) -> Result<SyncResult, SyncPassError> {
+        if self.cancelled() {
+            return Err(SyncPassError {
+                step: SyncStep::Listing,
+                source: SyncStoreError::Message("cancelled".into()),
+            });
+        }
         self.refresh_remote().await.map_err(|source| SyncPassError {
             step: SyncStep::Listing,
             source,
         })?;
+        if let Some(save) = &self.on_listed {
+            save(&self.state);
+        }
         self.scan_local().map_err(|err| SyncPassError {
             step: SyncStep::Scanning,
             source: scan_error(err),
@@ -216,28 +234,33 @@ impl<'a> SyncEngine<'a> {
 
     pub async fn refresh_remote(&mut self) -> Result<(), SyncStoreError> {
         if self.state.cursor.is_zero() {
-            let live = self.store.live_paths().await?;
-            let mut newest: Option<DateTime<Utc>> = None;
-            let mut newest_key = String::new();
-            for (path, info) in &live {
-                let remote = remote_slash(path);
-                if let Some((rel, true)) =
-                    Some(self.local_path_for_remote(&remote)).filter(|(_, ours)| *ours)
-                {
-                    let mut info = info.clone();
-                    info.path = rel.clone();
-                    self.state.apply_remote_event(&rel, &info);
-                }
-                if let Some(updated) = info.updated {
-                    if newest.map(|n| updated > n).unwrap_or(true) {
-                        newest = Some(updated);
-                        newest_key = composite_cursor(updated, &info.object_id);
+            if let Some((live, token)) = self.store.catalog_snapshot().await? {
+                self.apply_live_snapshot(&live);
+                self.set_cursor_from_token(&token);
+            } else {
+                let live = self.store.live_paths().await?;
+                let mut newest: Option<DateTime<Utc>> = None;
+                let mut newest_key = String::new();
+                for (path, info) in newest_live_paths(live) {
+                    let remote = remote_slash(&path);
+                    if let Some((rel, true)) =
+                        Some(self.local_path_for_remote(&remote)).filter(|(_, ours)| *ours)
+                    {
+                        let mut info = info.clone();
+                        info.path = rel.clone();
+                        self.state.apply_remote_event(&rel, &info);
+                    }
+                    if let Some(updated) = info.updated {
+                        if newest.map(|n| updated > n).unwrap_or(true) {
+                            newest = Some(updated);
+                            newest_key = composite_cursor(updated, &info.object_id);
+                        }
                     }
                 }
+                self.state.cursor.after = newest;
+                self.state.cursor.key = newest_key;
+                return Ok(());
             }
-            self.state.cursor.after = newest;
-            self.state.cursor.key = newest_key;
-            return Ok(());
         }
 
         let events = self
@@ -297,7 +320,6 @@ impl<'a> SyncEngine<'a> {
             if !ours {
                 continue;
             }
-            let mut info = info;
             info.path = rel.clone();
             self.state.apply_remote_event(&rel, &info);
         }
@@ -566,6 +588,9 @@ impl<'a> SyncEngine<'a> {
         let mut ops = Vec::new();
         for p in ordered {
             if is_reserved_sync_path(&p) || p.contains(".tessera-versions/") {
+                continue;
+            }
+            if self.is_skipped_local(&p) {
                 continue;
             }
             if unsafe_path_reason(&p).is_some() {
@@ -912,6 +937,17 @@ impl<'a> SyncEngine<'a> {
         let mut done = 0u32;
         self.report_progress(0, total);
         for op in &ops {
+            if self.cancelled() {
+                let _ = fs::remove_file(
+                    self.cfg.local_path.join(format!(
+                        ".tessera-download-{}-{}",
+                        std::process::id(),
+                        op.path.rsplit('/').next().unwrap_or("file")
+                    )),
+                );
+                res.errors.push("Sync was stopped.".into());
+                break;
+            }
             if pack_uploads && op.kind == OpKind::Upload && packed_done {
                 continue;
             }
@@ -1255,20 +1291,36 @@ impl<'a> SyncEngine<'a> {
             machine: re.machine.clone(),
             updated: re.updated,
         };
-        let n = match self.store.download(&info, &tmp).await {
+        let n = match self.store.download_cancellable(&info, &tmp, &self.cancel).await {
             Ok(n) => n,
             Err(err) => {
                 let _ = fs::remove_file(&tmp);
                 return Err(err);
             }
         };
+        if self.cancelled() {
+            let _ = fs::remove_file(&tmp);
+            return Err(SyncStoreError::Message("cancelled".into()));
+        }
         if dest.exists() {
             if let Some(lf) = self.local_file_for(p) {
                 if !lf.hash.is_empty() && !re.sha256.is_empty() && lf.hash != re.sha256 {
                     let _ = move_local_to_trash(&dest, &self.cfg.local_path);
                 }
-            } else if dest.exists() {
-                let _ = fs::remove_file(&dest);
+            } else {
+                // The scan skipped this file. Keep the local bytes beside the download.
+                let copy = self.unique_conflict_path(p, &conflict_name(p, &self.machine, self.now));
+                let copy_abs = self
+                    .cfg
+                    .local_path
+                    .join(copy.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(parent) = copy_abs.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                }
+                fs::rename(&dest, &copy_abs)
+                    .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                self.state.note_conflict(p, &copy);
             }
         }
         if let Err(e) = fs::rename(&tmp, &dest) {
@@ -1594,16 +1646,46 @@ impl<'a> SyncEngine<'a> {
     pub fn local_path_for_remote(&self, remote: &str) -> (String, bool) {
         let prefix = remote_slash(self.cfg.remote_prefix.trim_matches('/'));
         let remote = remote_slash(remote.trim_matches('/'));
-        if remote == prefix {
+        if path_key(&remote) == path_key(&prefix) {
             return (String::new(), false);
         }
-        let Some(rel) = remote.strip_prefix(&format!("{prefix}/")) else {
-            return (String::new(), false);
-        };
-        if rel.is_empty() || is_reserved_sync_path(rel) {
+        let prefix_parts: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+        let remote_parts: Vec<&str> = remote.split('/').filter(|part| !part.is_empty()).collect();
+        if remote_parts.len() <= prefix_parts.len() {
             return (String::new(), false);
         }
-        (nfc_path(rel), true)
+        for (want, got) in prefix_parts.iter().zip(remote_parts.iter()) {
+            if path_key(want) != path_key(got) {
+                return (String::new(), false);
+            }
+        }
+        let rel = remote_parts[prefix_parts.len()..].join("/");
+        if rel.is_empty() || is_reserved_sync_path(&rel) {
+            return (String::new(), false);
+        }
+        (nfc_path(&rel), true)
+    }
+
+    fn apply_live_snapshot(&mut self, live: &HashMap<String, PathInfo>) {
+        for (path, info) in newest_live_paths(live.clone()) {
+            let remote = remote_slash(&path);
+            if let Some((rel, true)) =
+                Some(self.local_path_for_remote(&remote)).filter(|(_, ours)| *ours)
+            {
+                let mut info = info.clone();
+                info.path = rel.clone();
+                self.state.apply_remote_event(&rel, &info);
+            }
+        }
+    }
+
+    fn set_cursor_from_token(&mut self, token: &str) {
+        self.state.cursor.key = token.to_string();
+        if let Some((stamp, _)) = token.split_once(' ') {
+            self.state.cursor.after = DateTime::parse_from_rfc3339(stamp)
+                .ok()
+                .map(|t| t.with_timezone(&Utc));
+        }
     }
 
     fn path_for_object_id(&self, id: &str) -> String {
@@ -1880,6 +1962,21 @@ fn is_upload_op(kind: OpKind) -> bool {
     )
 }
 
+fn newest_live_paths(live: HashMap<String, PathInfo>) -> HashMap<String, PathInfo> {
+    let mut out: HashMap<String, PathInfo> = HashMap::new();
+    for (path, info) in live {
+        match out.get(&path) {
+            Some(prev)
+                if prev.updated > info.updated
+                    || (prev.updated == info.updated && prev.object_id >= info.object_id) => {}
+            _ => {
+                out.insert(path, info);
+            }
+        }
+    }
+    out
+}
+
 fn composite_cursor(updated: DateTime<Utc>, object_id: &str) -> String {
     if object_id.contains(' ') {
         return object_id.to_string();
@@ -2133,6 +2230,91 @@ mod engine_tests {
             let err = engine.scan_local().unwrap_err();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn skipped_local_files_are_not_planned_as_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"local-edit").unwrap();
+        let store = MemSyncStore::new();
+        store.put("Docs/notes.txt", "remote", "testhost", Utc::now());
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.state.remote.insert(
+            "notes.txt".into(),
+            crate::sync::state::RemoteEntry {
+                object_id: "1".into(),
+                sha256: "remote".into(),
+                size: 6,
+                ..Default::default()
+            },
+        );
+        engine.skipped_local.insert("notes.txt".into());
+        let ops = engine.plan();
+        assert!(ops.iter().all(|op| op.path != "notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn download_does_not_delete_an_unscanned_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"keep-me").unwrap();
+        let store = MemSyncStore::new();
+        store.put("Docs/notes.txt", "remote-bytes", "testhost", Utc::now());
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.refresh_remote().await.unwrap();
+        engine.skipped_local.insert("notes.txt".into());
+        engine
+            .apply(vec![Op {
+                kind: OpKind::Download,
+                path: "notes.txt".into(),
+                extra: String::new(),
+                size: 12,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "remote-bytes"
+        );
+        let copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.contains("conflict")
+                    && std::fs::read_to_string(entry.path()).ok().as_deref() == Some("keep-me")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "local edits must stay beside the download");
+        assert!(engine.state.conflicts.values().any(|copy| copy.contains("conflict")));
+    }
+
+    #[tokio::test]
+    async fn zero_cursor_seeds_from_saved_catalog_without_full_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemSyncStore::new();
+        store.put("Docs/keep.txt", "keep", "testhost", Utc::now());
+        store.set_catalog_cursor(Some("2026-01-01T00:00:00.000000000Z abc".into()));
+        let mut engine = SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+        engine.refresh_remote().await.unwrap();
+        assert_eq!(store.list_calls(), 0);
+        assert!(engine.state.remote.contains_key("keep.txt"));
+        assert!(!engine.state.cursor.is_zero());
+    }
+
+    #[test]
+    fn folder_prefix_matches_without_changing_remote_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemSyncStore::new();
+        let mut cfg = cfg_at(dir.path());
+        cfg.remote_prefix = "Docs".into();
+        let engine = SyncEngine::new(cfg, SyncState::new("root"), &store, "testhost".into());
+        let (rel, ours) = engine.local_path_for_remote("docs/Notes.txt");
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            assert!(ours);
+            assert_eq!(rel, "Notes.txt");
+        } else {
+            assert!(!ours);
         }
     }
 

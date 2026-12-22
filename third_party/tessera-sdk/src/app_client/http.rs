@@ -37,10 +37,20 @@ impl<'de> serde::Deserialize<'de> for EmptyResponse {
     }
 }
 
+/// Listing a large account can take longer than a normal indexer call.
+const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+const LIST_RETRIES: u32 = 3;
+
 impl Client {
     pub(crate) fn new<U: IntoUrl>(base_url: U) -> Result<Self, Error> {
+        // rustls-tls-native-roots and system-proxy are enabled in Cargo.toml.
+        // The default builder then trusts the OS certificate store and the
+        // system proxy on macOS, Windows, and Linux.
+        let client = reqwest::Client::builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             url: base_url.into_url()?,
         })
     }
@@ -232,7 +242,7 @@ impl Client {
             query_params.push(("after", after.to_rfc3339())); // indexd expects RFC3339
             query_params.push(("key", id.to_string()));
         }
-        self.get_json::<_, _>("objects", app_key, Some(&query_params))
+        self.get_json_listing::<_, _>("objects", app_key, Some(&query_params))
             .await
     }
 
@@ -307,6 +317,36 @@ impl Client {
     ) -> Result<D, Error> {
         let url = self.url.join(path)?;
         get_json(&self.client, url, signing_key, query_params).await
+    }
+
+    async fn get_json_listing<D: DeserializeOwned, Q: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        signing_key: &PrivateKey,
+        query_params: Option<&Q>,
+    ) -> Result<D, Error> {
+        let url = self.url.join(path)?;
+        let mut last = None;
+        for attempt in 0..=LIST_RETRIES {
+            match get_json_for(
+                &self.client,
+                url.clone(),
+                signing_key,
+                query_params,
+                LIST_TIMEOUT,
+            )
+            .await
+            {
+                Ok(value) => return Ok(value),
+                Err(err) if listing_should_retry(&err) && attempt < LIST_RETRIES => {
+                    last = Some(err);
+                    let wait = Duration::from_millis(250 * 2u64.pow(attempt));
+                    tokio::time::sleep(wait).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Api("listing failed".into())))
     }
 
     /// Helper to either parse a successfully JSON response or return the error
@@ -440,6 +480,21 @@ async fn get_json<D: DeserializeOwned, Q: Serialize + ?Sized>(
         Duration::from_secs(15),
     )
     .await
+}
+
+fn listing_should_retry(err: &Error) -> bool {
+    match err {
+        Error::Reqwest(inner) => inner.is_timeout() || inner.is_connect() || inner.is_request(),
+        Error::Status { status, .. } => *status == 429 || (500..600).contains(status),
+        other => {
+            let text = other.to_string().to_lowercase();
+            text.contains("timed out")
+                || text.contains("timeout")
+                || text.contains("connection")
+                || text.contains("429")
+                || text.contains("http 5")
+        }
+    }
 }
 
 async fn get_json_for<D: DeserializeOwned, Q: Serialize + ?Sized>(
@@ -1498,6 +1553,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn listing_timeout_is_sixty_seconds() {
+        assert_eq!(LIST_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(LIST_RETRIES, 3);
+    }
+
+    #[tokio::test]
+    async fn listing_retries_a_busy_server_then_succeeds() {
+        let server = Server::run();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/objects"))
+                .times(..)
+                .respond_with(move || {
+                    let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n < 2 {
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body("busy")
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body("[]")
+                            .unwrap()
+                    }
+                }),
+        );
+        let app_key = PrivateKey::from_seed(&rand::random());
+        let client = Client::new(server.url("/").to_string()).unwrap();
+        let events = client.objects(&app_key, None, Some(100)).await.unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn listing_waits_longer_than_fifteen_seconds() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/objects")).respond_with(
+                httptest::responders::delay_and_then(
+                    std::time::Duration::from_secs(16),
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body("[]")
+                        .unwrap(),
+                ),
+            ),
+        );
+        let app_key = PrivateKey::from_seed(&rand::random());
+        let client = Client::new(server.url("/").to_string()).unwrap();
+        let events = client.objects(&app_key, None, Some(100)).await.unwrap();
+        assert!(events.is_empty());
     }
 
     #[tokio::test]

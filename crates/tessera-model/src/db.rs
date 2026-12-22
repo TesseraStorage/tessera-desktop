@@ -114,10 +114,29 @@ impl Database {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate_sync_schema(&conn)?;
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
-        })
+        };
+        db.recover_interrupted_jobs()?;
+        Ok(db)
+    }
+
+    /// After a quit or crash, nothing should stay marked running.
+    pub fn recover_interrupted_jobs(&self) -> Result<(), DbError> {
+        let now = now_stamp();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE transfer_jobs SET status = 'queued', error = NULL, updated_at = ?1
+             WHERE status IN ('running', 'finishing') AND id NOT LIKE 'sync-%'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE transfer_jobs SET status = 'cancelled', error = NULL, updated_at = ?1
+             WHERE status IN ('running', 'finishing', 'queued', 'paused') AND id LIKE 'sync-%'",
+            params![now],
+        )?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -684,5 +703,54 @@ mod tests {
         db.clear_user_data().unwrap();
         assert!(db.objects().unwrap().is_empty());
         assert_eq!(db.sync_root_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn leftover_running_jobs_are_reset_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_job(&Job {
+                id: "job-1".into(),
+                direction: Direction::Download,
+                remote_path: "a.txt".into(),
+                local_path: "/tmp/a.txt".into(),
+                object_id: None,
+                sha256: None,
+                bytes_done: 1,
+                bytes_total: 2,
+                status: JobStatus::Running,
+                error: None,
+                created_at: now_stamp(),
+                updated_at: now_stamp(),
+            })
+            .unwrap();
+            db.insert_job(&Job {
+                id: "sync-root-abcd".into(),
+                direction: Direction::Upload,
+                remote_path: "Docs/a.txt".into(),
+                local_path: "/tmp/a.txt".into(),
+                object_id: None,
+                sha256: None,
+                bytes_done: 0,
+                bytes_total: 2,
+                status: JobStatus::Finishing,
+                error: None,
+                created_at: now_stamp(),
+                updated_at: now_stamp(),
+            })
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let jobs = db.jobs().unwrap();
+        assert_eq!(
+            jobs.iter().find(|j| j.id == "job-1").unwrap().status,
+            JobStatus::Queued
+        );
+        assert_eq!(
+            jobs.iter().find(|j| j.id == "sync-root-abcd").unwrap().status,
+            JobStatus::Cancelled
+        );
     }
 }

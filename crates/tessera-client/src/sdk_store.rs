@@ -138,11 +138,15 @@ impl SdkStore {
                 (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
                 _ => None,
             };
-            let events = self
-                .sdk
-                .object_events(cursor, Some(100))
-                .await
-                .map_err(list_err)?;
+            let events = match self.sdk.object_events(cursor, Some(100)).await {
+                Ok(events) => events,
+                Err(err) => {
+                    if mark.is_some() {
+                        break;
+                    }
+                    return Err(list_err(err));
+                }
+            };
             if events.is_empty() {
                 break;
             }
@@ -515,11 +519,15 @@ impl ObjectStore for SdkStore {
                 (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
                 _ => None,
             };
-            let events = self
-                .sdk
-                .object_events(cursor, Some(100))
-                .await
-                .map_err(list_err)?;
+            let events = match self.sdk.object_events(cursor, Some(100)).await {
+                Ok(events) => events,
+                Err(err) => {
+                    if cursor_after.is_some() {
+                        break;
+                    }
+                    return Err(list_err(err));
+                }
+            };
             if events.is_empty() {
                 break;
             }
@@ -889,12 +897,13 @@ fn upload_err(err: impl ToString) -> StoreError {
     if text.to_lowercase().contains("cancel") {
         StoreError::Cancelled
     } else {
-        StoreError::Message(tessera_model::store::plain_upload_error(&text))
+        StoreError::remote(tessera_model::store::plain_upload_error(&text), text)
     }
 }
 
 fn list_err(err: impl ToString) -> StoreError {
-    StoreError::Message(tessera_model::store::plain_list_error(&err.to_string()))
+    let text = err.to_string();
+    StoreError::remote(tessera_model::store::plain_list_error(&text), text)
 }
 
 fn store_err(err: impl ToString) -> StoreError {
@@ -902,13 +911,14 @@ fn store_err(err: impl ToString) -> StoreError {
     if text.to_lowercase().contains("cancel") {
         StoreError::Cancelled
     } else {
-        StoreError::Message(tessera_model::plain_window_error(&text))
+        StoreError::remote(tessera_model::plain_window_error(&text), text)
     }
 }
 
 impl From<ClientError> for StoreError {
     fn from(err: ClientError) -> Self {
-        StoreError::Message(tessera_model::plain_window_error(&err.to_string()))
+        let text = err.to_string();
+        StoreError::remote(tessera_model::plain_window_error(&text), text)
     }
 }
 
@@ -1041,5 +1051,13 @@ mod tests {
         drop(places);
         note_place(&book, "job-a", again, 41.9, 12.5);
         assert!(book.lock().unwrap().by_job.get("job-a").is_none());
+    }
+
+    #[test]
+    fn listing_errors_keep_the_raw_status() {
+        let err = list_err("app error: indexd responded with an error: HTTP 401 expired");
+        assert_eq!(err.to_string(), tessera_model::store::LIST_FAILED_MESSAGE);
+        assert!(err.is_auth());
+        assert!(err.raw().contains("HTTP 401"));
     }
 }

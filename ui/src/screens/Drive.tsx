@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HardDrive, Loader2 } from "lucide-react";
 import { invoke } from "../api";
 import { Choice } from "../components/Choice";
@@ -37,6 +37,7 @@ export function DriveScreen({
   const [busy, setBusy] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [ready, setReady] = useState(false);
+  const lastPollError = useRef("");
   const lowBalance = Boolean(account && !account.gate.can_upload);
   const enabled = Boolean(status && status.phase !== "Off");
   const needsApproval = Boolean(status?.needs_approval);
@@ -45,7 +46,11 @@ export function DriveScreen({
     try {
       setStatus(await invoke<DriveStatus>("drive_status"));
     } catch (err) {
-      onNotice(shown(err));
+      const text = shown(err);
+      if (lastPollError.current !== text) {
+        lastPollError.current = text;
+        onNotice(text);
+      }
     } finally {
       setReady(true);
     }

@@ -103,6 +103,7 @@ export function Queue({
         const secure = finishing(job);
         const bar = job.status === "done" || secure ? 100 : pct;
         const upload = job.direction === "upload";
+        const syncRow = job.id.startsWith("sync-");
         return (
           <div className="job" key={job.id}>
             <div className="job-main">
@@ -117,9 +118,9 @@ export function Queue({
             </div>
             <span />
             <div className="row">
-              {(job.status === "running" || job.status === "queued") && !secure ? <button className="btn" onClick={() => onAction(job.id, "pause")}>Pause</button> : null}
-              {job.status === "paused" ? <button className="btn" onClick={() => onAction(job.id, "resume")}>Resume</button> : null}
-              {finished(job) && job.status !== "done" ? <button className="btn" onClick={() => onAction(job.id, "retry")}>Retry</button> : null}
+              {!syncRow && (job.status === "running" || job.status === "queued") && !secure ? <button className="btn" onClick={() => onAction(job.id, "pause")}>Pause</button> : null}
+              {!syncRow && job.status === "paused" ? <button className="btn" onClick={() => onAction(job.id, "resume")}>Resume</button> : null}
+              {!syncRow && finished(job) && job.status !== "done" ? <button className="btn" onClick={() => onAction(job.id, "retry")}>Retry</button> : null}
               {upload ? (
                 <Tip text="Where it's going">
                 <button className="btn square" aria-label="Where it's going" onClick={() => setMapId(job.id)}>
@@ -127,7 +128,7 @@ export function Queue({
                 </button>
                 </Tip>
               ) : null}
-              {!finished(job) ? <Tip text="Cancel"><button className="btn square" aria-label="Cancel" onClick={() => onAction(job.id, "cancel")}><X size={14} /></button></Tip> : null}
+              {!syncRow && !finished(job) ? <Tip text="Cancel"><button className="btn square" aria-label="Cancel" onClick={() => onAction(job.id, "cancel")}><X size={14} /></button></Tip> : null}
               {finished(job) ? <button className="btn" onClick={() => onAction(job.id, "dismiss")}>Dismiss</button> : null}
             </div>
           </div>
@@ -143,7 +144,7 @@ export function Queue({
             <p className="lede">{fileName(mapped.remote_path)}</p>
             <p className="lede">
               {places.length === 0
-                ? "Waiting for the first piece to land."
+                ? "Starting upload…"
                 : `Stored in ${places.length} ${places.length === 1 ? "place" : "places"}. A larger blue dot means more of the file is stored there.`}
               {home ? " Lines start at this computer and end at those places." : ""}
             </p>
