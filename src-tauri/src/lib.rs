@@ -212,6 +212,7 @@ impl Desktop {
     fn open() -> Result<Self, String> {
         let root = dirs::data_dir().ok_or("no data directory")?.join("Tessera");
         fs::create_dir_all(root.join("cache")).map_err(ui_err)?;
+        tessera_model::init_log(&root);
         let db = Arc::new(Database::open(&root.join("library.db")).map_err(ui_err)?);
         let sync = SyncSupervisor::new(Arc::clone(&db), machine_name());
         let drive = Arc::new(DriveSupervisor::new(root.clone()));
@@ -1797,6 +1798,13 @@ async fn save_diagnostics(app: AppHandle) -> Result<String, String> {
         text.push('\n');
         text.push_str(&sign_in);
     }
+    let log = tessera_model::read_log_text();
+    if !log.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&log);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -1890,7 +1898,7 @@ fn sync_pause(state: State<Desktop>, id: String, paused: bool) -> Result<(), Str
 
 #[tauri::command]
 async fn sync_now(state: State<'_, Desktop>, id: Option<String>) -> Result<(), String> {
-    state.sync.sync_now(id.as_deref()).await
+    state.sync.sync_now_from_user(id.as_deref()).await
 }
 
 #[tauri::command]
@@ -1957,8 +1965,28 @@ fn drive_plain(err: tessera_vfs::VfsError) -> String {
         tessera_vfs::VfsError::ReadOnly => {
             "Tessera Drive is read-only right now.".into()
         }
+        tessera_vfs::VfsError::Message(text) if plain_drive_message(&text) => text,
         _ => "Couldn't update Tessera Drive. Try again.".into(),
     }
+}
+
+fn plain_drive_message(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains("os error")
+        || lower.contains("errno")
+        || lower.contains("fusermount")
+        || lower.contains("libfuse")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    trimmed.chars().next().is_some_and(|c| c.is_uppercase())
+        && (trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?'))
 }
 
 #[tauri::command]
@@ -2397,6 +2425,32 @@ mod username_tests {
         assert_eq!(cached_username("  Ada  ", "acct-1").as_deref(), Some("Ada"));
         assert_eq!(cached_username("acct-1", "acct-1"), None);
         assert_eq!(cached_username("   ", "acct-1"), None);
+    }
+}
+
+#[cfg(test)]
+mod drive_plain_tests {
+    use super::drive_plain;
+    use tessera_vfs::VfsError;
+
+    #[test]
+    fn missing_linux_fuse_reaches_the_window() {
+        let message = "This computer needs the Linux drive helper before Tessera Drive can appear in Files. Files, Sync, Trash, Account, and Optimize storage still work.";
+        assert_eq!(
+            drive_plain(VfsError::Message(message.into())),
+            message
+        );
+    }
+
+    #[test]
+    fn raw_fuse_errors_stay_hidden() {
+        let shown = drive_plain(VfsError::Message(
+            "fusermount3: No such file or directory (os error 2)".into(),
+        ));
+        assert_eq!(shown, "Couldn't update Tessera Drive. Try again.");
+        assert!(!shown.to_lowercase().contains("fusermount"));
+        assert!(!shown.to_lowercase().contains("os error"));
+        assert!(!shown.to_lowercase().contains("fuse"));
     }
 }
 

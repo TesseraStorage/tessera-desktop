@@ -26,12 +26,15 @@ export function Overlay({
     (first ?? root)?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (document.querySelector(".menu")) return;
         event.preventDefault();
         onClose?.();
         return;
       }
       if (event.key !== "Tab" || !root) return;
-      const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+      const menu = document.querySelector<HTMLElement>(".menu");
+      const scope = menu ?? root;
+      const nodes = [...scope.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
         (node) => node.offsetParent !== null || node === document.activeElement,
       );
       if (nodes.length === 0) {

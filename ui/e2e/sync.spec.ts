@@ -38,7 +38,7 @@ test("sync screens show folder list, add flow, progress, pause, conflicts, and l
   });
   await page.getByRole("button", { name: "Files" }).click();
   await page.getByRole("button", { name: "Sync" }).click();
-  await expect(page.getByText("Syncing 3 of 12")).toBeVisible();
+  await expect(page.getByText("Syncing · 3 of 12 files")).toBeVisible();
   await page.screenshot({ path: `${shots}/sync-syncing.png` });
 
   await page.evaluate(() => {
@@ -65,4 +65,63 @@ test("sync screens show folder list, add flow, progress, pause, conflicts, and l
   await page.getByRole("button", { name: "Sync" }).click();
   await expect(page.getByText("Uploads paused until you top up. Downloads still work.", { exact: true })).toBeVisible();
   await page.screenshot({ path: `${shots}/sync-low-balance.png` });
+});
+
+test("How to sync opens above the Add folder modal and both extra modes can be picked", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: "Sync" }).click();
+  await page.getByRole("button", { name: "Add a folder" }).click();
+  await expect(page.getByRole("heading", { name: "Add a folder to sync" })).toBeVisible();
+
+  await page.getByRole("button", { name: "How to sync" }).click();
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  const stacked = await page.evaluate(() => {
+    const overlay = document.querySelector(".overlay");
+    const openMenu = document.querySelector(".menu");
+    if (!overlay || !openMenu) return { menuZ: 0, overlayZ: 0, menuOnTop: false };
+    const menuZ = Number(getComputedStyle(openMenu).zIndex);
+    const overlayZ = Number(getComputedStyle(overlay).zIndex);
+    const box = openMenu.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + 12, box.top + 12);
+    return { menuZ, overlayZ, menuOnTop: Boolean(hit && openMenu.contains(hit)) };
+  });
+  expect(stacked.menuZ).toBeGreaterThan(stacked.overlayZ);
+  expect(stacked.menuOnTop).toBe(true);
+
+  await page.getByRole("menuitem", { name: "Backup only" }).click();
+  await expect(page.getByRole("button", { name: "How to sync" })).toHaveText("Backup only");
+
+  await page.getByRole("button", { name: "How to sync" }).click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.getByRole("menuitem", { name: "Download only" }).click();
+  await expect(page.getByRole("button", { name: "How to sync" })).toHaveText("Download only");
+  await page.screenshot({ path: `${shots}/sync-how-to-sync.png` });
+  await page.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("sync card shows live progress and an expandable file list when some files fail", async ({ page }) => {
+  await signIn(page);
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraFunded?: () => void }).__tesseraFunded?.();
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.getByRole("button", { name: "Sync" }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraSyncScene?: (scene: string) => void }).__tesseraSyncScene?.("syncing");
+  });
+  await page.getByRole("button", { name: "Files" }).click();
+  await page.getByRole("button", { name: "Sync" }).click();
+  await expect(page.getByText("Syncing · 3 of 12 files")).toBeVisible();
+
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraSyncScene?: (scene: string) => void }).__tesseraSyncScene?.("failed");
+  });
+  await page.getByRole("button", { name: "Files" }).click();
+  await page.getByRole("button", { name: "Sync" }).click();
+  await expect(page.getByText("Needs attention · Some files couldn't be synced")).toBeVisible();
+  await page.getByText("See which files need attention").click();
+  await expect(page.getByText("notes.txt couldn't be synced")).toBeVisible();
+  await expect(page.getByText("photo.jpg couldn't be synced")).toBeVisible();
+  await page.screenshot({ path: `${shots}/sync-failed-files.png` });
 });

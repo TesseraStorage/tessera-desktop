@@ -253,7 +253,18 @@ pub fn linux_mount_messages(detail: &str) -> (String, String) {
     )
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn linux_mount_failure(err: std::io::Error) -> VfsError {
+    let user = crate::linux::fuse_mount_user_message(&err);
+    let (log, _) = linux_mount_messages(&err.to_string());
+    eprintln!("{log}");
+    if user == crate::linux::FUSE_NEEDED_MESSAGE {
+        eprintln!("Linux fuse3 drive helper is missing");
+    }
+    VfsError::Message(user.into())
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
 fn linux_mount_failure(err: impl std::fmt::Display) -> VfsError {
     let (log, user) = linux_mount_messages(&err.to_string());
     eprintln!("{log}");
@@ -353,9 +364,22 @@ mod tests {
 
     #[test]
     fn linux_mount_failure_returns_plain_user_message() {
-        let err = linux_mount_failure("libfuse exploded");
+        #[cfg(target_os = "linux")]
+        let err = linux_mount_failure(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let err = linux_mount_failure("permission denied");
         match err {
             VfsError::Message(text) => {
+                #[cfg(target_os = "linux")]
+                if !crate::linux::linux_fuse_runtime_ready() {
+                    assert_eq!(text, crate::linux::FUSE_NEEDED_MESSAGE);
+                } else {
+                    assert_eq!(text, DRIVE_MOUNT_USER_MESSAGE);
+                }
+                #[cfg(not(target_os = "linux"))]
                 assert_eq!(text, DRIVE_MOUNT_USER_MESSAGE);
                 assert!(!text.to_ascii_lowercase().contains("fuse"));
             }

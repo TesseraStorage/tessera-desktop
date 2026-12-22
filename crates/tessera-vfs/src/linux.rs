@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +23,74 @@ use crate::fs::{OpenFlags, Vfs};
 
 const TTL: Duration = Duration::from_secs(1);
 const ROOT: u64 = 1;
+
+/// Shown when Drive cannot mount because the Linux drive helper is missing.
+/// Keep this free of helper names, paths, and OS error text.
+pub const FUSE_NEEDED_MESSAGE: &str = "This computer needs the Linux drive helper before Tessera Drive can appear in Files. Files, Sync, Trash, Account, and Optimize storage still work.";
+
+const FILE_MANAGER_MOUNT_FAILED: &str =
+    "Tessera Drive couldn't appear in your file manager. Try again.";
+
+/// True when this computer can open `/dev/fuse` and run a FUSE mount helper.
+pub fn linux_fuse_runtime_ready() -> bool {
+    fuse_device_ready() && fusermount_helper_present()
+}
+
+/// Map a mount failure to a window-safe sentence.
+pub fn fuse_mount_user_message(err: &Error) -> &'static str {
+    if missing_linux_fuse(err) {
+        FUSE_NEEDED_MESSAGE
+    } else {
+        FILE_MANAGER_MOUNT_FAILED
+    }
+}
+
+fn fuse_device_ready() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_ok()
+}
+
+fn fusermount_helper_present() -> bool {
+    const CANDIDATES: [&str; 6] = [
+        "fusermount3",
+        "/bin/fusermount3",
+        "/usr/bin/fusermount3",
+        "fusermount",
+        "/bin/fusermount",
+        "/usr/bin/fusermount",
+    ];
+    CANDIDATES.iter().any(|name| helper_runs(name))
+}
+
+fn helper_runs(name: &str) -> bool {
+    if name.contains('/') {
+        return Path::new(name).is_file();
+    }
+    Command::new(name)
+        .arg("-h")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn missing_linux_fuse(err: &Error) -> bool {
+    if !linux_fuse_runtime_ready() {
+        return true;
+    }
+    if err.kind() == ErrorKind::NotFound {
+        return true;
+    }
+    let text = err.to_string().to_lowercase();
+    text.contains("fusermount")
+        || text.contains("/dev/fuse")
+        || text.contains("libfuse")
+        || (text.contains("fuse") && text.contains("no such file"))
+}
 
 struct Inode {
     path: String,
@@ -510,6 +580,9 @@ pub struct FuseSession {
 
 impl FuseSession {
     pub fn mount(vfs: Arc<Vfs>, mountpoint: &Path) -> std::io::Result<Self> {
+        if !linux_fuse_runtime_ready() {
+            return Err(Error::new(ErrorKind::NotFound, FUSE_NEEDED_MESSAGE));
+        }
         std::fs::create_dir_all(mountpoint)?;
         let fs = FuseDrive::new(vfs);
         let session = fuser::spawn_mount2(
@@ -538,4 +611,41 @@ impl FuseSession {
 #[allow(dead_code)]
 fn _unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fuse_mount_user_message, FUSE_NEEDED_MESSAGE};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn missing_linux_fuse_is_explained_in_plain_language() {
+        let err = Error::new(ErrorKind::NotFound, "No such file or directory (os error 2)");
+        let message = fuse_mount_user_message(&err);
+        assert_eq!(message, FUSE_NEEDED_MESSAGE);
+        assert!(message.contains("Linux drive helper"));
+        assert!(message.contains("Files"));
+        assert!(message.contains("Sync"));
+        assert!(message.contains("Trash"));
+        assert!(message.contains("Account"));
+        assert!(message.contains("Optimize storage"));
+        let lower = message.to_lowercase();
+        assert!(!lower.contains("os error"));
+        assert!(!lower.contains("fuse"));
+        assert!(!lower.contains("fusermount"));
+        assert!(!lower.contains("libfuse"));
+        assert!(!lower.contains("errno"));
+        assert!(!message.contains('/'));
+    }
+
+    #[test]
+    fn other_mount_failures_stay_plain_language() {
+        let err = Error::new(ErrorKind::PermissionDenied, "permission denied");
+        let message = fuse_mount_user_message(&err);
+        assert_eq!(
+            message,
+            "Tessera Drive couldn't appear in your file manager. Try again."
+        );
+        assert!(!message.to_lowercase().contains("permission denied"));
+    }
 }

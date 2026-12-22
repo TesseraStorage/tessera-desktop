@@ -98,6 +98,7 @@ export interface SyncRootStatus {
   detail: string;
   done: number;
   total: number;
+  failures?: string[];
 }
 
 export interface SyncConflict {
