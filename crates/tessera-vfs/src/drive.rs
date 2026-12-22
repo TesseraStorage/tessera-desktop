@@ -74,6 +74,29 @@ impl DriveSupervisor {
         default_mountpoint()
     }
 
+    /// Folder the file manager should open. On macOS this is the Finder
+    /// domain location, not a plain folder created ahead of time.
+    pub fn open_path(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(path) = crate::macos::user_visible_path() {
+                return path;
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                let cloud = PathBuf::from(home).join("Library/CloudStorage");
+                if let Ok(entries) = std::fs::read_dir(&cloud) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name == "Tessera" || name.starts_with("Tessera-") {
+                            return entry.path();
+                        }
+                    }
+                }
+            }
+        }
+        self.mountpoint()
+    }
+
     pub fn open_label() -> &'static str {
         if cfg!(target_os = "macos") {
             "Open in Finder"
@@ -125,9 +148,11 @@ impl DriveSupervisor {
             .clone()
             .ok_or_else(|| VfsError::Message("Sign in to turn on Tessera Drive.".into()))?;
         let mountpoint = self.mountpoint();
-        std::fs::create_dir_all(&mountpoint).map_err(|_| {
-            VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
-        })?;
+        if !cfg!(target_os = "macos") {
+            std::fs::create_dir_all(&mountpoint).map_err(|_| {
+                VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
+            })?;
+        }
         let opts = Options {
             cache_dir: self.root.join("drive-cache"),
             staging_dir: self.root.join("drive-staging"),
@@ -199,6 +224,47 @@ impl DriveSupervisor {
         let _ = std::fs::create_dir_all(self.root.join("drive-cache"));
     }
 
+    pub fn wipe_cache_only(&self) {
+        let _ = std::fs::remove_dir_all(self.root.join("drive-cache"));
+        let _ = std::fs::create_dir_all(self.root.join("drive-cache"));
+    }
+
+    /// Keep unsynced Drive files after a failed sign-out flush.
+    pub fn preserve_unsynced(&self, account_id: &str) -> PathBuf {
+        let staging = self.root.join("drive-staging");
+        let dest = self
+            .root
+            .join("drive-unsynced")
+            .join(sanitize_account(account_id));
+        let _ = std::fs::create_dir_all(dest.parent().unwrap_or(&self.root));
+        if dest.exists() {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        if staging.exists() && std::fs::rename(&staging, &dest).is_err() {
+            let _ = copy_dir(&staging, &dest);
+        }
+        dest
+    }
+
+    pub fn restore_unsynced(&self, account_id: &str) {
+        let saved = self
+            .root
+            .join("drive-unsynced")
+            .join(sanitize_account(account_id));
+        if !saved.exists() {
+            return;
+        }
+        let staging = self.root.join("drive-staging");
+        let _ = std::fs::create_dir_all(&staging);
+        if let Ok(entries) = std::fs::read_dir(&saved) {
+            for entry in entries.flatten() {
+                let dest = staging.join(entry.file_name());
+                let _ = std::fs::rename(entry.path(), dest);
+            }
+        }
+        let _ = std::fs::remove_dir_all(saved);
+    }
+
     pub fn set_low_balance(&self, low: bool) {
         *self.low_balance.lock() = low;
         if let Some(vfs) = self.vfs.lock().as_ref() {
@@ -224,6 +290,32 @@ fn cache_dir_usage(dir: &Path) -> u64 {
         total
     }
     walk(dir)
+}
+
+fn sanitize_account(account_id: &str) -> String {
+    let cleaned: String = account_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    if cleaned.is_empty() {
+        "account".into()
+    } else {
+        cleaned
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn default_mountpoint() -> PathBuf {
@@ -277,6 +369,8 @@ fn mount_native(
     _root: &Path,
     _needs_approval: &Mutex<bool>,
 ) -> Result<Mounted> {
+    #[cfg(target_os = "macos")]
+    let _ = mountpoint;
     #[cfg(target_os = "linux")]
     {
         crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
@@ -305,6 +399,7 @@ fn mount_native(
         if crate::macos::register_domain().is_err() {
             *_needs_approval.lock() = true;
         }
+        crate::macos::signal_enumerator();
         Ok(Mounted::Provider(host))
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -324,9 +419,10 @@ fn app_group_socket(fallback_root: &Path) -> PathBuf {
         if let Some(parent) = group.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        return group;
+        let short = group.with_file_name(crate::macos_proto::SOCKET_FILE_NAME);
+        return short;
     }
-    fallback_root.join("drive.sock")
+    fallback_root.join(crate::macos_proto::SOCKET_FILE_NAME)
 }
 
 fn unmount_native(mounted: Mounted) {
@@ -385,5 +481,22 @@ mod tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    #[test]
+    fn unsynced_drive_files_are_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = DriveSupervisor::new(dir.path().to_path_buf());
+        let staging = dir.path().join("drive-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("keep.bin"), b"unsynced").unwrap();
+        let kept = drive.preserve_unsynced("acct-1");
+        assert!(kept.join("keep.bin").is_file());
+        assert!(!staging.join("keep.bin").exists());
+        drive.restore_unsynced("acct-1");
+        assert_eq!(
+            std::fs::read(dir.path().join("drive-staging").join("keep.bin")).unwrap(),
+            b"unsynced"
+        );
     }
 }

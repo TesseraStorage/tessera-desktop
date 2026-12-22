@@ -28,6 +28,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tessera-billing.workspace = true
 tessera-client.workspace = true
@@ -36,3 +37,5 @@ tessera-vfs.workspace = true
 tessera_storage = { path = "../third_party/tessera-sdk" }
 tokio.workspace = true
 tokio-util = "0.7"
+libc = "0.2"
+signal-hook = { version = "0.3", features = ["iterator"] }

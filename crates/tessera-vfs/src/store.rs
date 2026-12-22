@@ -38,6 +38,7 @@ pub struct MemStore {
     blocked: AtomicBool,
     uploads: AtomicUsize,
     reads: AtomicUsize,
+    fail_paths: Mutex<std::collections::HashSet<String>>,
 }
 
 struct MemInner {
@@ -57,6 +58,7 @@ impl MemStore {
             blocked: AtomicBool::new(false),
             uploads: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
+            fail_paths: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -92,6 +94,10 @@ impl MemStore {
 
     pub fn read_count(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    pub fn fail_uploads_for(&self, path: &str) {
+        self.fail_paths.lock().insert(path.to_string());
     }
 }
 
@@ -152,6 +158,9 @@ impl VfsStore for MemStore {
     fn upload(&self, path: &str, data: &[u8], mtime: SystemTime) -> Result<VfsObject> {
         if self.blocked.load(Ordering::SeqCst) {
             return Err(VfsError::Message("HTTP 402 insufficient balance".into()));
+        }
+        if self.fail_paths.lock().contains(path) {
+            return Err(VfsError::Message("upload failed for this file".into()));
         }
         self.uploads.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock();

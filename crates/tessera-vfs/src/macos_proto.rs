@@ -5,6 +5,82 @@ use serde::Serialize;
 
 pub const FILE_PROVIDER_BUNDLE_ID: &str = "storage.tessera.desktop.fileprovider";
 pub const NEEDS_APPROVAL: &str = "needs-approval";
+/// Short socket name so the Unix path stays under the 104-byte macOS limit.
+pub const SOCKET_FILE_NAME: &str = "d.sock";
+pub const MAX_UNIX_SOCKET_PATH: usize = 103;
+pub const APP_GROUP_ID: &str = "group.storage.tessera.desktop";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderErrorKind {
+    NoSuchItem,
+    NotAuthenticated,
+    ServerUnreachable,
+    Failed,
+}
+
+pub fn socket_path_fits(path: &str) -> bool {
+    path.len() <= MAX_UNIX_SOCKET_PATH
+}
+
+pub fn reply_ok(ok: Option<bool>) -> bool {
+    ok == Some(true)
+}
+
+pub fn map_provider_error(detail: &str) -> ProviderErrorKind {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("enoent")
+    {
+        ProviderErrorKind::NoSuchItem
+    } else if lower.contains("sign in")
+        || lower.contains("not authenticated")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+    {
+        ProviderErrorKind::NotAuthenticated
+    } else if lower.contains("unreachable")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("offline")
+    {
+        ProviderErrorKind::ServerUnreachable
+    } else {
+        ProviderErrorKind::Failed
+    }
+}
+
+pub fn registration_already_exists(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("already exists")
+        || lower.contains("already added")
+        || lower.contains("domain exists")
+}
+
+pub fn registration_wait_failed(finished: bool, helper_failed: bool) -> bool {
+    !finished || helper_failed
+}
+
+pub fn item_identifier(object_id: &str, path: &str, dir: bool) -> String {
+    if !object_id.is_empty() {
+        object_id.to_string()
+    } else if dir {
+        format!("dir:{path}")
+    } else {
+        format!("path:{path}")
+    }
+}
+
+pub fn change_anchor(cursor: u64) -> String {
+    format!("c{cursor}")
+}
+
+pub fn parse_change_anchor(anchor: &str) -> u64 {
+    anchor
+        .strip_prefix('c')
+        .and_then(|rest| rest.parse().ok())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderReply {
@@ -236,5 +312,59 @@ mod tests {
     fn error_reply_never_collapses_blank_detail_to_unavailable() {
         let reply = fail_reply("   ");
         assert_eq!(reply.error.as_deref(), Some("drive request failed"));
+    }
+
+    #[test]
+    fn failed_json_reply_is_not_treated_as_success() {
+        assert!(!reply_ok(Some(false)));
+        assert!(!reply_ok(None));
+        assert!(reply_ok(Some(true)));
+    }
+
+    #[test]
+    fn missing_stat_maps_to_no_such_item() {
+        assert_eq!(
+            map_provider_error("no such file or directory"),
+            ProviderErrorKind::NoSuchItem
+        );
+        assert_eq!(
+            map_provider_error("Sign in to turn on Tessera Drive."),
+            ProviderErrorKind::NotAuthenticated
+        );
+        assert_eq!(
+            map_provider_error("connection timed out"),
+            ProviderErrorKind::ServerUnreachable
+        );
+    }
+
+    #[test]
+    fn domain_already_exists_is_success() {
+        assert!(registration_already_exists(
+            "The domain already exists."
+        ));
+        assert!(!registration_already_exists("permission denied"));
+    }
+
+    #[test]
+    fn registration_timeout_is_failure() {
+        assert!(registration_wait_failed(false, false));
+        assert!(registration_wait_failed(true, true));
+        assert!(!registration_wait_failed(true, false));
+    }
+
+    #[test]
+    fn object_ids_are_stable_item_identifiers() {
+        assert_eq!(item_identifier("abc", "docs/a.txt", false), "abc");
+        assert_eq!(item_identifier("", "docs", true), "dir:docs");
+        assert_eq!(parse_change_anchor(&change_anchor(7)), 7);
+    }
+
+    #[test]
+    fn short_socket_name_fits_unix_limit() {
+        let path = format!(
+            "/Users/a-reasonably-long-mac-username/Library/Group Containers/{APP_GROUP_ID}/{SOCKET_FILE_NAME}"
+        );
+        assert!(socket_path_fits(&path), "{path} is {} chars", path.len());
+        assert!(!socket_path_fits(&"x".repeat(104)));
     }
 }

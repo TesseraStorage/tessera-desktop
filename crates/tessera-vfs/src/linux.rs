@@ -54,15 +54,45 @@ fn fuse_device_ready() -> bool {
 }
 
 fn fusermount_helper_present() -> bool {
-    const CANDIDATES: [&str; 6] = [
-        "fusermount3",
-        "/bin/fusermount3",
-        "/usr/bin/fusermount3",
-        "fusermount",
-        "/bin/fusermount",
-        "/usr/bin/fusermount",
-    ];
-    CANDIDATES.iter().any(|name| helper_runs(name))
+    crate::linux_proto::FUSERMOUNT3_CANDIDATES
+        .iter()
+        .any(|name| helper_runs(name))
+}
+
+fn stale_mount(mountpoint: &Path) -> bool {
+    if let Ok(meta) = std::fs::metadata(mountpoint) {
+        let _ = meta;
+    } else if let Some(errno) = std::io::Error::last_os_error().raw_os_error() {
+        if crate::linux_proto::looks_disconnected(errno) {
+            return true;
+        }
+    }
+    if let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") {
+        if crate::linux_proto::mountinfo_has_fuse_mount(&info, &mountpoint.to_string_lossy())
+            && std::fs::read_dir(mountpoint).is_err()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn recover_stale_mount(mountpoint: &Path) {
+    if !stale_mount(mountpoint) {
+        return;
+    }
+    for helper in crate::linux_proto::FUSERMOUNT3_CANDIDATES {
+        let status = Command::new(helper)
+            .args(crate::linux_proto::STALE_UNMOUNT_ARGS)
+            .arg(mountpoint)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.map(|s| s.success()).unwrap_or(false) {
+            break;
+        }
+    }
 }
 
 fn helper_runs(name: &str) -> bool {
@@ -584,6 +614,7 @@ impl FuseSession {
             return Err(Error::new(ErrorKind::NotFound, FUSE_NEEDED_MESSAGE));
         }
         std::fs::create_dir_all(mountpoint)?;
+        recover_stale_mount(mountpoint);
         let fs = FuseDrive::new(vfs);
         let session = fuser::spawn_mount2(
             fs,
@@ -647,5 +678,12 @@ mod tests {
             "Tessera Drive couldn't appear in your file manager. Try again."
         );
         assert!(!message.to_lowercase().contains("permission denied"));
+    }
+
+    #[test]
+    fn helper_candidates_are_fusermount3_only() {
+        assert!(crate::linux_proto::FUSERMOUNT3_CANDIDATES
+            .iter()
+            .all(|name| crate::linux_proto::helper_is_fusermount3(name)));
     }
 }

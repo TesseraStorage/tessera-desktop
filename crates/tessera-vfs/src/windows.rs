@@ -13,37 +13,47 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 use windows::Win32::Storage::CloudFilters::{
-    CfConnectSyncRoot, CfCreatePlaceholders, CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo,
-    CfRegisterSyncRoot, CfUnregisterSyncRoot, CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED,
-    CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-    CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE,
-    CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
-    CF_CALLBACK_TYPE_NOTIFY_RENAME, CF_CONNECTION_KEY, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-    CF_CREATE_FLAG_NONE, CF_FS_METADATA, CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY,
-    CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL, CF_INSYNC_POLICY_TRACK_ALL,
-    CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_ACK_DELETE_FLAG_NONE, CF_OPERATION_ACK_RENAME_FLAG_NONE,
-    CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+    CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
+    CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfRegisterSyncRoot, CfUnregisterSyncRoot,
+    CfUpdatePlaceholder, CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED, CF_CALLBACK_INFO,
+    CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA,
+    CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
+    CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
+    CF_CONNECTION_KEY, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONVERT_FLAG_MARK_IN_SYNC,
+    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HARDLINK_POLICY_NONE,
+    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL,
+    CF_INSYNC_POLICY_TRACK_ALL, CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_ACK_DELETE_FLAG_NONE,
+    CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+    CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA,
     CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
     CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_STANDARD_INFO,
     CF_POPULATION_POLICY, CF_POPULATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY_PARTIAL,
-    CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_UPDATE_FLAG_MARK_IN_SYNC,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING,
 };
 
 use crate::fs::{OpenFlags, Vfs};
 use crate::windows_proto::{
-    close_should_upload, fetch_data_reply, missing_placeholders, relative_from_callback_path,
-    rename_action, PlaceholderSpec, RenameAction,
+    case_collision_names, close_needs_byte_compare, close_should_upload, fetch_data_reply,
+    missing_placeholders, reconcile_local_entry, relative_from_callback_path, rename_action,
+    PlaceholderSpec, RemoteReconcile, RenameAction,
 };
 
 fn wide(path: &Path) -> Vec<u16> {
-    OsStr::new(path)
+    let text = path.to_string_lossy();
+    let owned = if text.len() >= 260 && !text.starts_with(r"\\?\") {
+        format!(r"\\?\{}", text.replace('/', "\\"))
+    } else {
+        text.into_owned()
+    };
+    OsStr::new(&owned)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -100,13 +110,23 @@ impl CloudDrive {
             ..Default::default()
         };
         unsafe {
-            CfRegisterSyncRoot(
+            if CfRegisterSyncRoot(
                 PCWSTR(path.as_ptr()),
                 &registration,
                 &policies,
-                CF_REGISTER_FLAG_NONE,
+                CF_REGISTER_FLAG_UPDATE,
             )
-            .map_err(|e| e.to_string())?;
+            .is_err()
+            {
+                let _ = CfUnregisterSyncRoot(PCWSTR(path.as_ptr()));
+                CfRegisterSyncRoot(
+                    PCWSTR(path.as_ptr()),
+                    &registration,
+                    &policies,
+                    CF_REGISTER_FLAG_NONE,
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         populate_placeholders(&vfs, mountpoint)?;
         let callbacks = [
@@ -202,8 +222,8 @@ fn spawn_placeholder_refresh(
     })
 }
 
-fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
-    fn walk(vfs: &Vfs, mountpoint: &Path, rel: &str) -> Result<(), String> {
+fn populate_placeholders(vfs: &Arc<Vfs>, mountpoint: &Path) -> Result<(), String> {
+    fn walk(vfs: &Arc<Vfs>, mountpoint: &Path, rel: &str) -> Result<(), String> {
         let entries = vfs.readdir(rel).map_err(|e| e.to_string())?;
         let base = if rel.is_empty() {
             mountpoint.to_path_buf()
@@ -221,6 +241,12 @@ fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
                 size: entry.size,
             })
             .collect();
+        let collisions = case_collision_names(&existing);
+        for (kept, other) in collisions {
+            eprintln!("Drive found two names that differ only by letter case: {kept} and {other}");
+        }
+        reconcile_directory(vfs, &base, rel, &remote, &existing)?;
+        let existing = existing_names(&base);
         let missing = missing_placeholders(&remote, &existing);
         create_placeholders(&base, &missing)?;
         for entry in entries {
@@ -231,6 +257,70 @@ fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
         Ok(())
     }
     walk(vfs, mountpoint, "")
+}
+
+fn reconcile_directory(
+    vfs: &Arc<Vfs>,
+    base: &Path,
+    rel: &str,
+    remote: &[PlaceholderSpec],
+    existing: &[String],
+) -> Result<(), String> {
+    let remote_names: Vec<String> = remote.iter().map(|entry| entry.name.clone()).collect();
+    for name in existing {
+        let local = base.join(name);
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let (in_sync, _) = placeholder_dirty_state(&local);
+        let is_placeholder = in_sync.is_some();
+        let local_size = std::fs::metadata(&local).ok().map(|m| m.len() as i64);
+        let remote_size = remote
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            .map(|entry| entry.size);
+        match reconcile_local_entry(
+            name,
+            &remote_names,
+            is_placeholder,
+            in_sync,
+            local_size,
+            remote_size,
+        ) {
+            RemoteReconcile::DeleteClean => {
+                let _ = dehydrate_path(&local);
+                if local.is_dir() {
+                    let _ = std::fs::remove_dir_all(&local);
+                } else {
+                    let _ = std::fs::remove_file(&local);
+                }
+            }
+            RemoteReconcile::KeepDirtyConflict => {
+                eprintln!("Drive kept a local copy of {child_rel} after it was removed from the account");
+            }
+            RemoteReconcile::Update => {
+                if let Some(spec) = remote.iter().find(|entry| entry.name.eq_ignore_ascii_case(name))
+                {
+                    let _ = update_placeholder(&local, spec);
+                }
+            }
+            RemoteReconcile::Leave | RemoteReconcile::Create => {}
+        }
+        if !is_placeholder {
+            if local.is_dir() {
+                if vfs.stat(&child_rel).is_err() {
+                    let _ = vfs.mkdir(&child_rel);
+                }
+            } else if let Ok(data) = std::fs::read(&local) {
+                if vfs.write_file(&child_rel, &data).is_ok() {
+                    let _ = convert_to_placeholder(&local, &child_rel);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn existing_names(dir: &Path) -> Vec<String> {
@@ -458,7 +548,10 @@ fn placeholder_dirty_state(path: &Path) -> (Option<bool>, Option<i64>) {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
-            FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0,
+            FILE_READ_ATTRIBUTES.0
+                | FILE_READ_DATA.0
+                | FILE_WRITE_DATA.0
+                | FILE_WRITE_ATTRIBUTES.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
@@ -515,21 +608,128 @@ unsafe extern "system" fn file_closed(
             != 0
     };
     let is_dir = local.is_dir();
+    if is_dir && !deleted {
+        if ctx.vfs.stat(&rel).is_err() {
+            if let Err(err) = ctx.vfs.mkdir(&rel) {
+                eprintln!("Drive could not save folder {rel}: {err}");
+            }
+        }
+        return;
+    }
     let (in_sync, modified) = placeholder_dirty_state(&local);
-    let local_bytes = std::fs::read(&local).ok();
-    let store_bytes = ctx.vfs.read_file(&rel).ok();
-    let local_matches = match (&local_bytes, &store_bytes) {
-        (Some(local), Some(store)) => Some(local == store),
+    let local_meta = std::fs::metadata(&local).ok();
+    let remote = ctx.vfs.stat(&rel).ok();
+    let local_size = local_meta.as_ref().map(|m| m.len() as i64);
+    let remote_size = remote.as_ref().map(|info| info.size);
+    let mut local_matches = match (local_size, remote_size) {
+        (Some(local_len), Some(remote_len)) if local_len != remote_len => Some(false),
+        (Some(_), Some(_)) if in_sync == Some(true) && modified.unwrap_or(0) == 0 => Some(true),
         _ => None,
     };
+    if close_needs_byte_compare(
+        in_sync.is_some(),
+        in_sync,
+        modified,
+        local_size,
+        remote_size,
+    ) {
+        let local_bytes = std::fs::read(&local).ok();
+        let store_bytes = ctx.vfs.read_file(&rel).ok();
+        local_matches = match (&local_bytes, &store_bytes) {
+            (Some(local), Some(store)) => Some(local == store),
+            _ => local_matches,
+        };
+    }
     if !close_should_upload(is_dir, deleted, in_sync, modified, local_matches) {
         return;
     }
-    if let Some(data) = local_bytes {
-        if let Err(err) = ctx.vfs.write_file(&rel, &data) {
-            eprintln!("Drive could not save {rel} after close: {err}");
+    match std::fs::read(&local) {
+        Ok(data) => {
+            if let Err(err) = ctx.vfs.write_file(&rel, &data) {
+                eprintln!("Drive could not save {rel} after close: {err}");
+            } else if in_sync.is_none() {
+                let _ = convert_to_placeholder(&local, &rel);
+            }
         }
+        Err(err) => eprintln!("Drive could not read {rel} after close: {err}"),
     }
+}
+
+fn convert_to_placeholder(path: &Path, identity: &str) -> Result<(), String> {
+    with_file_handle(path, |handle| unsafe {
+        let bytes = identity.as_bytes();
+        CfConvertToPlaceholder(
+            handle,
+            Some(bytes.as_ptr() as *const _),
+            bytes.len() as u32,
+            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
+fn update_placeholder(path: &Path, spec: &PlaceholderSpec) -> Result<(), String> {
+    with_file_handle(path, |handle| unsafe {
+        let meta = CF_FS_METADATA {
+            BasicInfo: windows::Win32::Storage::FileSystem::FILE_BASIC_INFO {
+                FileAttributes: if spec.dir {
+                    FILE_ATTRIBUTE_DIRECTORY.0
+                } else {
+                    FILE_ATTRIBUTE_NORMAL.0
+                },
+                ..Default::default()
+            },
+            FileSize: if spec.dir { 0 } else { spec.size.max(0) },
+        };
+        let bytes = spec.path.as_bytes();
+        CfUpdatePlaceholder(
+            handle,
+            Some(&meta),
+            Some(bytes.as_ptr() as *const _),
+            bytes.len() as u32,
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn dehydrate_path(path: &Path) -> Result<(), String> {
+    with_file_handle(path, |handle| unsafe {
+        CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None).map_err(|e| e.to_string())
+    })
+}
+
+fn with_file_handle(
+    path: &Path,
+    op: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Result<(), String>,
+) -> Result<(), String> {
+    let wide_path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_path.as_ptr()),
+            FILE_READ_ATTRIBUTES.0
+                | FILE_READ_DATA.0
+                | FILE_WRITE_DATA.0
+                | FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let result = op(handle);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
 }
 
 fn ack_delete(info: &CF_CALLBACK_INFO, success: bool) {

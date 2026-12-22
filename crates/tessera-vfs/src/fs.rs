@@ -14,8 +14,9 @@ use parking_lot::Mutex;
 use crate::cache::DiskCache;
 use crate::error::{Result, VfsError};
 use crate::path::{
-    base_name, clean_path, conflict_name, dir_from_placeholder, folder_placeholder, is_junk,
-    is_reserved, join_path, parent_path, valid_name,
+    base_name, case_fold_key, case_insensitive_drive, clean_path, conflict_name,
+    dir_from_placeholder, folder_placeholder, is_junk, is_reserved, join_path, parent_path,
+    valid_name,
 };
 use crate::store::{hash_bytes, VfsObject, VfsStore};
 
@@ -90,6 +91,7 @@ struct Pending {
     base_id: String,
     base_sha: String,
     due: SystemTime,
+    attempts: u32,
 }
 
 struct Inner {
@@ -99,6 +101,8 @@ struct Inner {
     pending: HashMap<String, Pending>,
     paused: bool,
     closed: bool,
+    cursor: u64,
+    snapshot: HashMap<String, (String, i64)>,
 }
 
 pub struct Vfs {
@@ -138,6 +142,8 @@ impl Vfs {
                 pending: HashMap::new(),
                 paused: false,
                 closed: false,
+                cursor: 1,
+                snapshot: HashMap::new(),
             }),
             opts: Mutex::new(opts),
             queue_inflight: AtomicU64::new(0),
@@ -213,6 +219,7 @@ impl Vfs {
                         base_id,
                         base_sha,
                         due: SystemTime::now(),
+                        attempts: 0,
                     },
                 );
             } else {
@@ -240,6 +247,7 @@ impl Vfs {
                         base_id: String::new(),
                         base_sha: String::new(),
                         due: SystemTime::now(),
+                        attempts: 0,
                     },
                 );
             }
@@ -262,9 +270,11 @@ impl Vfs {
             .collect();
         inner.nodes.clear();
         inner.dirs = HashSet::from([String::new()]);
+        let objs = disambiguate_remote_objects(objs);
         for obj in objs {
             ingest_locked(&mut inner, obj);
         }
+        bump_cursor_locked(&mut inner);
         for (p, n) in keep {
             if let Some(cur) = inner.nodes.get_mut(&p) {
                 cur.staging = n.staging;
@@ -438,6 +448,7 @@ impl Vfs {
             }
             inner.dirs.insert(p.clone());
             ensure_parents_locked(&mut inner, &p);
+            bump_cursor_locked(&mut inner);
         }
         let remote = folder_placeholder(&p);
         match self.store.upload(&remote, &[], SystemTime::now()) {
@@ -476,6 +487,7 @@ impl Vfs {
             let mut inner = self.inner.lock();
             inner.nodes.remove(&p);
             inner.pending.remove(&p);
+            bump_cursor_locked(&mut inner);
             drop(inner);
             if let Some(staging) = n.staging {
                 let _ = fs::remove_file(&staging);
@@ -496,7 +508,9 @@ impl Vfs {
         };
         if is_dir {
             self.trash_placeholder(&p)?;
-            self.inner.lock().dirs.remove(&p);
+            let mut inner = self.inner.lock();
+            inner.dirs.remove(&p);
+            bump_cursor_locked(&mut inner);
             return Ok(());
         }
         Err(VfsError::NotFound)
@@ -574,6 +588,7 @@ impl Vfs {
             }
             inner.nodes.insert(newp.clone(), node);
             ensure_parents_locked(&mut inner, &newp);
+            bump_cursor_locked(&mut inner);
             drop(inner);
             if !obj.id.is_empty() {
                 let updated = self
@@ -967,6 +982,7 @@ impl Vfs {
                 base_id,
                 base_sha,
                 due: SystemTime::now() + debounce,
+                attempts: 0,
             },
         );
     }
@@ -982,10 +998,68 @@ impl Vfs {
                 .map(|(k, _)| k.clone())
                 .collect()
         };
+        let mut first = None;
         for p in due {
-            self.flush_now(&p)?;
+            if let Err(err) = self.flush_now(&p) {
+                tessera_model::log_line(&format!("Drive could not save a file: {err}"));
+                self.backoff_pending(&p);
+                if first.is_none() {
+                    first = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first {
+            return Err(err);
         }
         Ok(())
+    }
+
+    fn backoff_pending(&self, p: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(pending) = inner.pending.get_mut(p) {
+            pending.attempts = pending.attempts.saturating_add(1);
+            let shift = pending.attempts.min(6);
+            let delay = Duration::from_millis(400u64.saturating_mul(1 << shift).min(30_000));
+            pending.due = SystemTime::now() + delay;
+        }
+    }
+
+    pub fn catalog_cursor(&self) -> u64 {
+        self.inner.lock().cursor
+    }
+
+    pub fn changes_since(&self, cursor: u64) -> (u64, Vec<Info>, Vec<String>) {
+        let inner = self.inner.lock();
+        let mut updated = Vec::new();
+        let mut deleted = Vec::new();
+        if cursor < inner.cursor {
+            let mut live: HashMap<String, (String, i64)> = HashMap::new();
+            for (path, node) in &inner.nodes {
+                live.insert(path.clone(), (node.obj.id.clone(), node.size));
+                let previous = inner.snapshot.get(path);
+                if previous != live.get(path) {
+                    if let Ok(info) = stat_locked(&inner, path) {
+                        updated.push(info);
+                    }
+                }
+            }
+            for path in inner.snapshot.keys() {
+                if !live.contains_key(path) {
+                    deleted.push(path.clone());
+                }
+            }
+        }
+        drop(inner);
+        if cursor < self.inner.lock().cursor {
+            let mut inner = self.inner.lock();
+            inner.snapshot = inner
+                .nodes
+                .iter()
+                .map(|(path, node)| (path.clone(), (node.obj.id.clone(), node.size)))
+                .collect();
+        }
+        let cursor_now = self.inner.lock().cursor;
+        (cursor_now, updated, deleted)
     }
 
     pub fn flush_now(&self, p: &str) -> Result<()> {
@@ -1047,6 +1121,7 @@ impl Vfs {
                             base_id: base_id.clone(),
                             base_sha: base_sha.clone(),
                             due: SystemTime::now(),
+                            attempts: 0,
                         },
                     );
                 }
@@ -1118,6 +1193,7 @@ impl Vfs {
                             base_id: next_id,
                             base_sha: next_sha,
                             due: SystemTime::now(),
+                            attempts: 0,
                         },
                     );
                     return Ok(());
@@ -1161,6 +1237,7 @@ impl Vfs {
                 }
             }
             inner.pending.remove(p);
+            bump_cursor_locked(&mut inner);
         }
         let _ = fs::remove_file(&staging);
         let _ = fs::remove_file(sidecar_for(&staging));
@@ -1211,7 +1288,39 @@ impl Vfs {
     }
 }
 
+fn disambiguate_remote_objects(objs: Vec<VfsObject>) -> Vec<VfsObject> {
+    if !case_insensitive_drive() {
+        return objs;
+    }
+    let paths: Vec<String> = objs.iter().map(|obj| obj.path.clone()).collect();
+    let mapped = crate::path::disambiguate_case_collisions(&paths);
+    objs.into_iter()
+        .zip(mapped)
+        .map(|(mut obj, (from, to))| {
+            if from != to {
+                tessera_model::log_line(&format!(
+                    "Drive kept both files that differ only by letter case: {from} and {to}"
+                ));
+                obj.path = to;
+            }
+            obj
+        })
+        .collect()
+}
+
+fn bump_cursor_locked(inner: &mut Inner) {
+    inner.cursor = inner.cursor.saturating_add(1);
+}
+
 fn ingest_locked(inner: &mut Inner, obj: VfsObject) {
+    if case_insensitive_drive() {
+        let key = case_fold_key(&obj.path);
+        if inner.nodes.keys().any(|existing| {
+            case_fold_key(existing) == key && existing != &obj.path
+        }) {
+            return;
+        }
+    }
     if let Some(dir) = dir_from_placeholder(&obj.path) {
         if !dir.is_empty() && !is_reserved(&dir) {
             inner.dirs.insert(dir.clone());

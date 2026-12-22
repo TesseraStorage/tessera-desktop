@@ -21,6 +21,7 @@ xcrun swiftc \
   -framework Foundation \
   -framework UniformTypeIdentifiers \
   -application-extension \
+  -Xlinker -e -Xlinker _NSExtensionMain \
   -o "$out/Contents/MacOS/TesseraFileProvider" \
   "$src/FileProviderExtension.swift"
 mkdir -p "$root/target/release" "$root/target/debug"
@@ -32,4 +33,18 @@ xcrun swiftc \
   -o "$root/target/release/tessera-register-domain" \
   "$src/RegisterDomain.swift"
 cp "$root/target/release/tessera-register-domain" "$root/target/debug/tessera-register-domain"
+
+identity="${APPLE_SIGNING_IDENTITY:-}"
+sign_id="-"
+if [[ -n "$identity" ]]; then
+  sign_id="$identity"
+fi
+# Sign nested Drive code inside-out: extension first, then the helper.
+codesign --force --sign "$sign_id" \
+  --entitlements "$src/TesseraFileProvider.entitlements" \
+  "$out"
+codesign --force --sign "$sign_id" \
+  "$root/target/release/tessera-register-domain"
+codesign --force --sign "$sign_id" \
+  "$root/target/debug/tessera-register-domain"
 echo "built $out"

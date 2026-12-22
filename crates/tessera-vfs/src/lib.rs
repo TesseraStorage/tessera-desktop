@@ -9,6 +9,7 @@ mod catalog;
 mod drive;
 mod error;
 mod fs;
+pub mod linux_proto;
 pub mod macos_proto;
 mod path;
 mod store;
@@ -36,7 +37,9 @@ pub use drive::{
 };
 pub use error::{Result, VfsError};
 pub use fs::{Handle, Info, OpenFlags, Options, Status, Vfs, DEFAULT_CACHE_SIZE, DEFAULT_DEBOUNCE};
-pub use path::{conflict_name, is_junk, is_reserved};
+pub use path::{
+    case_insensitive_drive, conflict_name, disambiguate_case_collisions, is_junk, is_reserved,
+};
 pub use store::{MemStore, VfsObject, VfsStore};
 
 #[cfg(windows)]
