@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -36,6 +36,8 @@ use tessera_storage::generate_recovery_phrase;
 use tokio_util::sync::CancellationToken;
 
 mod updates;
+
+static APP: OnceLock<AppHandle> = OnceLock::new();
 
 struct Desktop {
     root: PathBuf,
@@ -424,6 +426,7 @@ impl Desktop {
             tokio::runtime::Handle::current(),
             self.root.join("drive-staging"),
         );
+        self.drive.restore_unsynced(&saved.account_id);
         self.drive.set_store(Arc::new(catalog));
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&engine));
@@ -443,11 +446,28 @@ impl Desktop {
         Ok(())
     }
 
-    fn logout_local(&self) {
+    fn logout_local(&self) -> Option<String> {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.stop_optimize();
-        let _ = self.drive.disable();
-        self.drive.wipe_local_dirs();
+        let account_id = match self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phase()
+        {
+            tessera_model::Phase::SignedIn { account_id, .. } => account_id.clone(),
+            _ => String::new(),
+        };
+        let flush = self.drive.disable();
+        let notice = if let Err(err) = flush {
+            tessera_model::log_line(&format!("Drive could not finish saving before sign-out: {err}"));
+            let _ = self.drive.preserve_unsynced(&account_id);
+            self.drive.wipe_cache_only();
+            Some("Some Drive files could not be saved before sign-out. Those files were kept on this computer.".into())
+        } else {
+            self.drive.wipe_local_dirs();
+            None
+        };
         self.drive.clear_store();
         self.sync.stop();
         self.sync.detach_store();
@@ -475,6 +495,7 @@ impl Desktop {
             .logout();
         let _ = fs::remove_dir_all(self.root.join("cache"));
         let _ = fs::create_dir_all(self.root.join("cache"));
+        notice
     }
 
     fn shutdown_background(&self) {
@@ -613,8 +634,11 @@ async fn login(state: State<'_, Desktop>, phrase: String) -> Result<PhaseDto, St
 async fn logout(state: State<'_, Desktop>) -> Result<PhaseDto, String> {
     let _guard = state.session_lock.lock().await;
     let _ = clear_keychain_within(KEYCHAIN_LOAD_TIMEOUT).await;
-    state.logout_local();
-    Ok(state.phase())
+    let notice = state.logout_local();
+    Ok(match state.phase() {
+        PhaseDto::SignedOut { .. } => PhaseDto::SignedOut { notice },
+        other => other,
+    })
 }
 
 #[tauri::command]
@@ -2092,7 +2116,7 @@ async fn drive_clear_cache(state: State<'_, Desktop>) -> Result<DriveStatusDto, 
 
 #[tauri::command]
 fn drive_open(app: AppHandle, state: State<Desktop>) -> Result<(), String> {
-    let path = state.drive.mountpoint();
+    let path = state.drive.open_path();
     app.opener()
         .open_path(path.to_string_lossy().to_string(), None::<&str>)
         .map_err(|_| "Couldn't open Tessera Drive.".to_string())
@@ -2355,7 +2379,15 @@ pub fn run() {
         }
         std::process::exit(0);
     }
+    #[cfg(unix)]
+    install_shutdown_signals();
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -2386,6 +2418,7 @@ pub fn run() {
                     })
                     .build(app);
             }
+            let _ = APP.set(app.handle().clone());
             app.manage(desktop);
             // Linux keeps the native title bar. A custom drag region does not
             // move, resize, or close the window reliably under GNOME on Wayland.
@@ -2477,6 +2510,27 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(unix)]
+fn install_shutdown_signals() {
+    let mut signals = match signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ]) {
+        Ok(signals) => signals,
+        Err(_) => return,
+    };
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            if let Some(app) = APP.get() {
+                if let Some(state) = app.try_state::<Desktop>() {
+                    state.shutdown_background();
+                }
+            }
+            std::process::exit(0);
+        }
+    });
 }
 
 #[cfg(test)]

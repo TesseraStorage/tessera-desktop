@@ -140,13 +140,11 @@ fn load_in(items: &impl Items) -> Result<Option<SavedSession>, String> {
                 forget_legacy(items);
                 Ok(Some(session))
             }
-            Err(()) => {
-                forget(items);
-                Err(UNAVAILABLE.to_string())
-            }
+            Err(()) => Err(UNAVAILABLE.to_string()),
         },
         Slot::Denied => {
-            forget(items);
+            // A new build or a signature change can deny the read. Keep the
+            // saved sign-in so the next launch can try again.
             Err(UNAVAILABLE.to_string())
         }
     }
@@ -360,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_read_removes_the_item() {
+    fn a_denied_read_keeps_the_saved_sign_in() {
         let mem = Mem::new();
         mem.items.lock().unwrap().insert(SESSION.into(), session_json(&sample()));
         mem.deny.lock().unwrap().insert(SESSION.into());
@@ -370,6 +368,18 @@ mod tests {
         };
         assert_eq!(err, UNAVAILABLE);
         assert!(!err.contains("errSec"));
+        assert!(mem.items.lock().unwrap().contains_key(SESSION));
+    }
+
+    #[test]
+    fn corrupt_saved_sign_in_is_removed() {
+        let mem = Mem::new();
+        mem.items.lock().unwrap().insert(SESSION.into(), "{not-json".into());
+        let err = match load_in(&mem) {
+            Err(err) => err,
+            Ok(_) => panic!("corrupt data should not return a sign-in"),
+        };
+        assert_eq!(err, UNAVAILABLE);
         assert!(!mem.items.lock().unwrap().contains_key(SESSION));
     }
 

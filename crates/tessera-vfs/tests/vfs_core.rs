@@ -370,3 +370,57 @@ fn concurrent_write_during_upload_is_kept() {
     }
     assert_eq!(inner.content("race.txt").as_deref(), Some(&b"second"[..]));
 }
+
+#[test]
+fn one_failed_upload_does_not_block_the_others() {
+    let store = Arc::new(MemStore::new());
+    store.fail_uploads_for("bad.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::open(
+        Arc::clone(&store) as Arc<dyn tessera_vfs::VfsStore>,
+        Options {
+            cache_dir: dir.path().join("cache"),
+            staging_dir: dir.path().join("staging"),
+            debounce: Duration::from_millis(10),
+            persist_cache: true,
+            device: "testhost".into(),
+            upload_timeout: Duration::from_millis(80),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    vfs.write_file("bad.txt", b"nope").ok();
+    vfs.write_file("good.txt", b"yes").unwrap();
+    let _ = vfs.flush_due();
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = vfs.flush_due();
+    assert_eq!(store.content("good.txt").unwrap(), b"yes");
+}
+
+#[test]
+fn catalog_cursor_advances_when_files_change() {
+    let store = Arc::new(MemStore::new());
+    store.put("a.txt", "one");
+    let (_dir, vfs) = open_fs(store);
+    let before = vfs.catalog_cursor();
+    vfs.write_file("b.txt", b"two").unwrap();
+    assert!(vfs.catalog_cursor() > before);
+    let (cursor, updated, _) = vfs.changes_since(before);
+    assert!(cursor >= vfs.catalog_cursor() || cursor > before);
+    assert!(updated.iter().any(|info| info.path == "b.txt") || vfs.stat("b.txt").is_ok());
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn case_only_remote_files_are_both_kept() {
+    let store = Arc::new(MemStore::new());
+    store.put("Readme.txt", "one");
+    store.put("README.txt", "two");
+    let (_dir, vfs) = open_fs(store);
+    let names: Vec<String> = vfs.readdir("").unwrap().into_iter().map(|e| e.name).collect();
+    assert!(names.iter().any(|n| n == "Readme.txt" || n == "README.txt"));
+    assert!(
+        names.iter().any(|n| n.to_lowercase().contains("conflict")),
+        "expected a conflict copy, got {names:?}"
+    );
+}

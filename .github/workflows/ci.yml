@@ -34,8 +34,14 @@ jobs:
       - name: File Provider extension
         if: runner.os == 'macOS'
         run: bash scripts/build-file-provider.sh
+      - name: File Provider binary checks
+        if: runner.os == 'macOS'
+        run: bash scripts/check-macos-drive.sh target/fileprovider/TesseraFileProvider.appex
       - name: Rust tests
-        run: cargo test -p tessera-model -p tessera-billing -p tessera-client -p tessera-vfs && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
+        run: cargo test --workspace --exclude tessera-desktop && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
+      - name: Desktop tests
+        if: runner.os != 'Linux'
+        run: cargo test -p tessera-desktop --lib
       - name: Clippy
         run: cargo clippy -p tessera-model -p tessera-billing -p tessera-client -p tessera-vfs --all-targets
       - uses: actions/setup-node@v4
@@ -113,6 +119,8 @@ jobs:
           test -d "$app/Contents/PlugIns/TesseraFileProvider.appex"
           test -x "$app/Contents/PlugIns/TesseraFileProvider.appex/Contents/MacOS/TesseraFileProvider"
           test -x "$app/Contents/MacOS/tessera-register-domain"
+          bash scripts/sign-macos-app.sh "$app"
+          bash scripts/check-macos-drive.sh "$app"
       - name: Launch smoke test
         run: ./target/release/tessera-desktop --self-test
 
@@ -252,6 +260,8 @@ jobs:
             test -d "$app/Contents/PlugIns/TesseraFileProvider.appex"
             test -x "$app/Contents/PlugIns/TesseraFileProvider.appex/Contents/MacOS/TesseraFileProvider"
             test -x "$app/Contents/MacOS/tessera-register-domain"
+            bash scripts/sign-macos-app.sh "$app"
+            bash scripts/check-macos-drive.sh "$app"
             sidecar=""
             while IFS= read -r candidate; do
               base=$(basename "$candidate")

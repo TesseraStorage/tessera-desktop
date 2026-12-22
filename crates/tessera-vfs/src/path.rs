@@ -1,5 +1,7 @@
 //! Path rules for the mounted drive. Reserved Tessera namespaces stay hidden.
 
+use std::collections::HashMap;
+
 use unicode_normalization::UnicodeNormalization;
 
 pub const FOLDERS_PREFIX: &str = ".tessera-folders/v1";
@@ -166,6 +168,38 @@ pub fn valid_name(name: &str) -> bool {
     !name.contains('/') && !name.contains('\\')
 }
 
+/// Windows and macOS treat names that differ only by case as the same file.
+pub fn case_insensitive_drive() -> bool {
+    cfg!(windows) || cfg!(target_os = "macos")
+}
+
+pub fn case_fold_key(path: &str) -> String {
+    nfc(path).to_lowercase()
+}
+
+/// When two remote paths differ only by case, keep the first and give the
+/// other a conflict name so a case-insensitive disk never silently overwrites.
+pub fn disambiguate_case_collisions(paths: &[String]) -> Vec<(String, String)> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let key = case_fold_key(path);
+        if let Some(kept) = seen.get(&key) {
+            if kept != path {
+                let parent = parent_path(path);
+                let name = base_name(path);
+                let renamed = join_path(parent, &conflict_name(name, "drive", "case", 1));
+                out.push((path.clone(), renamed));
+                continue;
+            }
+        } else {
+            seen.insert(key, path.clone());
+        }
+        out.push((path.clone(), path.clone()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +223,19 @@ mod tests {
         );
         assert_eq!(clean_path("a/../b").unwrap(), "b");
         assert!(clean_path("../x").is_err());
+    }
+
+    #[test]
+    fn case_only_remote_names_get_a_conflict_copy() {
+        let mapped = disambiguate_case_collisions(&[
+            "Readme.txt".into(),
+            "README.txt".into(),
+            "notes.txt".into(),
+        ]);
+        assert_eq!(mapped[0], ("Readme.txt".into(), "Readme.txt".into()));
+        assert_eq!(mapped[1].0, "README.txt");
+        assert_ne!(mapped[1].1, "README.txt");
+        assert!(mapped[1].1.to_lowercase().contains("conflict"));
+        assert_eq!(mapped[2], ("notes.txt".into(), "notes.txt".into()));
     }
 }

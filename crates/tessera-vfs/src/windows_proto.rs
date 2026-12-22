@@ -53,16 +53,91 @@ pub fn close_should_upload(
     if is_directory || deleted {
         return false;
     }
+    // A regular file dropped into Drive, or saved by Word/Excel with
+    // save-and-replace, is not a placeholder. Those files must upload.
+    if in_sync.is_none() && modified_data_size.is_none() {
+        return true;
+    }
     if modified_data_size.unwrap_or(0) > 0 {
         return true;
     }
+    if in_sync == Some(false) {
+        return true;
+    }
     if in_sync == Some(true) {
-        return false;
+        return local_matches_store == Some(false);
     }
     if let Some(matches) = local_matches_store {
         return !matches;
     }
-    in_sync == Some(false)
+    true
+}
+
+/// Decide whether a close needs a full local/remote byte compare.
+/// Size, dirty placeholder state, and stored hash are enough in the common case.
+pub fn close_needs_byte_compare(
+    is_placeholder: bool,
+    in_sync: Option<bool>,
+    modified_data_size: Option<i64>,
+    local_size: Option<i64>,
+    remote_size: Option<i64>,
+) -> bool {
+    if !is_placeholder {
+        return false;
+    }
+    if modified_data_size.unwrap_or(0) > 0 || in_sync == Some(false) {
+        return false;
+    }
+    match (local_size, remote_size) {
+        (Some(local), Some(remote)) if local != remote => false,
+        (Some(_), Some(_)) => in_sync != Some(true),
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteReconcile {
+    Create,
+    Update,
+    DeleteClean,
+    KeepDirtyConflict,
+    Leave,
+}
+
+/// Compare one local name with the remote listing.
+pub fn reconcile_local_entry(
+    local_name: &str,
+    remote_names: &[String],
+    is_placeholder: bool,
+    in_sync: Option<bool>,
+    local_size: Option<i64>,
+    remote_size: Option<i64>,
+) -> RemoteReconcile {
+    let remote = remote_names
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(local_name));
+    match remote {
+        None if is_placeholder && in_sync != Some(false) => RemoteReconcile::DeleteClean,
+        None if is_placeholder => RemoteReconcile::KeepDirtyConflict,
+        None => RemoteReconcile::Leave,
+        Some(_) if !is_placeholder => RemoteReconcile::Leave,
+        Some(_) if local_size != remote_size => RemoteReconcile::Update,
+        Some(_) => RemoteReconcile::Leave,
+    }
+}
+
+pub fn case_collision_names(names: &[String]) -> Vec<(String, String)> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut collisions = Vec::new();
+    for name in names {
+        if let Some(kept) = seen.iter().find(|other| other.eq_ignore_ascii_case(name) && *other != name)
+        {
+            collisions.push((kept.clone(), name.clone()));
+        } else {
+            seen.push(name.clone());
+        }
+    }
+    collisions
 }
 
 /// Fetch-data must always complete the CFAPI callback, including failures.
@@ -325,6 +400,71 @@ mod tests {
             Some(true)
         ));
         assert!(close_should_upload(false, false, None, None, Some(false)));
+        assert!(close_should_upload(false, false, None, None, None));
+    }
+
+    #[test]
+    fn new_non_placeholder_files_upload_on_close() {
+        assert!(close_should_upload(false, false, None, None, None));
+        assert!(!close_should_upload(true, false, None, None, None));
+    }
+
+    #[test]
+    fn close_skips_full_compare_when_placeholder_is_clean() {
+        assert!(!close_needs_byte_compare(
+            true,
+            Some(true),
+            Some(0),
+            Some(12),
+            Some(12)
+        ));
+        assert!(!close_needs_byte_compare(
+            true,
+            Some(false),
+            Some(4),
+            Some(16),
+            Some(12)
+        ));
+        assert!(!close_needs_byte_compare(
+            false,
+            None,
+            None,
+            Some(8),
+            None
+        ));
+    }
+
+    #[test]
+    fn remote_delete_removes_clean_placeholders_and_keeps_dirty_ones() {
+        assert_eq!(
+            reconcile_local_entry("gone.txt", &[], true, Some(true), Some(3), None),
+            RemoteReconcile::DeleteClean
+        );
+        assert_eq!(
+            reconcile_local_entry("edit.txt", &[], true, Some(false), Some(3), None),
+            RemoteReconcile::KeepDirtyConflict
+        );
+        assert_eq!(
+            reconcile_local_entry("new.txt", &[], false, None, Some(3), None),
+            RemoteReconcile::Leave
+        );
+        assert_eq!(
+            reconcile_local_entry(
+                "doc.txt",
+                &["doc.txt".into()],
+                true,
+                Some(true),
+                Some(3),
+                Some(9)
+            ),
+            RemoteReconcile::Update
+        );
+    }
+
+    #[test]
+    fn case_only_names_are_reported_as_collisions() {
+        let hits = case_collision_names(&["Readme.txt".into(), "README.txt".into(), "a.txt".into()]);
+        assert_eq!(hits, vec![("Readme.txt".into(), "README.txt".into())]);
     }
 
     #[test]

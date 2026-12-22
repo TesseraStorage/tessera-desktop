@@ -3,7 +3,9 @@
 
 #![cfg(target_os = "macos")]
 
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs::{OpenFlags, Vfs};
 use crate::macos_proto::{
-    base64_encode, decode_write_payload, fail_reply, interpret_registration, registration_result,
-    RegisterDecision,
+    fail_reply, interpret_registration, registration_result, socket_path_fits, RegisterDecision,
+    SOCKET_FILE_NAME,
 };
 
 #[derive(Debug, Deserialize)]
@@ -23,7 +25,9 @@ struct Request {
     op: String,
     path: Option<String>,
     dest: Option<String>,
-    data_b64: Option<String>,
+    id: Option<String>,
+    file: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,9 +36,17 @@ struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     entries: Option<Vec<EntryDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    data_b64: Option<String>,
+    entry: Option<EntryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,21 +55,48 @@ struct EntryDto {
     path: String,
     dir: bool,
     size: i64,
+    id: String,
 }
 
 pub struct FileProviderHost {
     socket: PathBuf,
+    lock_path: PathBuf,
+    _lock: std::fs::File,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FileProviderHost {
     pub fn start(vfs: Arc<Vfs>, socket: &Path) -> std::io::Result<Self> {
-        if socket.exists() {
-            let _ = std::fs::remove_file(socket);
+        if !socket_path_fits(&socket.to_string_lossy()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "socket path is too long",
+            ));
         }
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        let lock_path = socket.with_file_name(format!("{SOCKET_FILE_NAME}.lock"));
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "drive socket is already in use",
+            ));
+        }
+        if socket.exists() {
+            if UnixStream::connect(socket).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "drive socket is already in use",
+                ));
+            }
+            let _ = std::fs::remove_file(socket);
         }
         let listener = UnixListener::bind(socket)?;
         listener.set_nonblocking(true)?;
@@ -66,6 +105,8 @@ impl FileProviderHost {
         let thread = thread::spawn(move || serve(listener, vfs, stop_thread));
         Ok(Self {
             socket: socket.to_path_buf(),
+            lock_path,
+            _lock: lock,
             stop,
             thread: Some(thread),
         })
@@ -84,6 +125,7 @@ impl Drop for FileProviderHost {
             let _ = thread.join();
         }
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
@@ -108,7 +150,7 @@ fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 64 * 1024 * 1024 {
+    if len > 1024 * 1024 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "frame too large",
@@ -130,55 +172,95 @@ fn handle_client(mut stream: UnixStream, vfs: Arc<Vfs>) -> std::io::Result<()> {
     let body = read_frame(&mut stream)?;
     let reply = match serde_json::from_slice::<Request>(&body) {
         Ok(req) => dispatch(&vfs, req),
-        Err(_) => Reply {
-            ok: false,
-            error: Some("bad request".into()),
-            entries: None,
-            data_b64: None,
-        },
+        Err(_) => fail("bad request"),
     };
     let payload = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
     write_frame(&mut stream, &payload)?;
     Ok(())
 }
 
+fn entry_dto(info: crate::fs::Info) -> EntryDto {
+    EntryDto {
+        name: info.name,
+        path: info.path,
+        dir: info.dir,
+        size: info.size,
+        id: crate::macos_proto::item_identifier(&info.object_id, &info.path, info.dir),
+    }
+}
+
 fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
-    let path = req.path.unwrap_or_default();
+    let path = resolve_path(vfs, req.path.as_deref(), req.id.as_deref());
     match req.op.as_str() {
         "readdir" => match vfs.readdir(&path) {
             Ok(list) => Reply {
                 ok: true,
                 error: None,
-                entries: Some(
-                    list.into_iter()
-                        .map(|e| EntryDto {
-                            name: e.name,
-                            path: e.path,
-                            dir: e.dir,
-                            size: e.size,
-                        })
-                        .collect(),
-                ),
-                data_b64: None,
+                code: None,
+                entries: Some(list.into_iter().map(entry_dto).collect()),
+                entry: None,
+                file: None,
+                cursor: Some(vfs.catalog_cursor()),
+                deleted: None,
             },
             Err(err) => fail_detail("readdir", &err.to_string()),
         },
-        "read" => match vfs.read_file(&path) {
-            Ok(data) => Reply {
+        "stat" => match vfs.stat(&path) {
+            Ok(info) => Reply {
                 ok: true,
                 error: None,
+                code: None,
                 entries: None,
-                data_b64: Some(base64_encode(&data)),
+                entry: Some(entry_dto(info)),
+                file: None,
+                cursor: None,
+                deleted: None,
             },
+            Err(err) => fail_detail("stat", &err.to_string()),
+        },
+        "read" => match vfs.read_file(&path) {
+            Ok(data) => {
+                let dest = req.file.clone().unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join(format!("td-{}.bin", std::process::id()))
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                if let Some(parent) = Path::new(&dest).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&dest, data) {
+                    Ok(()) => Reply {
+                        ok: true,
+                        error: None,
+                        code: None,
+                        entries: None,
+                        entry: None,
+                        file: Some(dest),
+                        cursor: None,
+                        deleted: None,
+                    },
+                    Err(err) => fail_detail("read", &err.to_string()),
+                }
+            }
             Err(err) => fail_detail("read", &err.to_string()),
         },
         "write" => {
-            let data = match decode_write_payload(req.data_b64.as_deref()) {
-                Ok(data) => data,
-                Err(err) => return fail_detail("write", &err),
+            let data = if let Some(file) = req.file.as_deref() {
+                match std::fs::read(file) {
+                    Ok(data) => data,
+                    Err(err) => return fail_detail("write", &err.to_string()),
+                }
+            } else {
+                Vec::new()
             };
             match vfs.write_file(&path, &data) {
-                Ok(()) => ok(),
+                Ok(()) => {
+                    if let Some(file) = req.file.as_deref() {
+                        let _ = std::fs::remove_file(file);
+                    }
+                    ok()
+                }
                 Err(err) => fail_detail("write", &err.to_string()),
             }
         }
@@ -194,30 +276,86 @@ fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
             Ok(()) => ok(),
             Err(err) => fail_detail("rename", &err.to_string()),
         },
+        "changes" => {
+            let from = req
+                .cursor
+                .as_deref()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+            let (cursor, updated, deleted) = vfs.changes_since(from);
+            Reply {
+                ok: true,
+                error: None,
+                code: None,
+                entries: Some(updated.into_iter().map(entry_dto).collect()),
+                entry: None,
+                file: None,
+                cursor: Some(cursor),
+                deleted: Some(deleted),
+            }
+        }
+        "cursor" => Reply {
+            ok: true,
+            error: None,
+            code: None,
+            entries: None,
+            entry: None,
+            file: None,
+            cursor: Some(vfs.catalog_cursor()),
+            deleted: None,
+        },
         other => fail_detail(other, "unsupported drive request"),
     }
+}
+
+fn resolve_path(vfs: &Arc<Vfs>, path: Option<&str>, id: Option<&str>) -> String {
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        return path.to_string();
+    }
+    let Some(id) = id.filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    if let Some(rest) = id.strip_prefix("dir:").or_else(|| id.strip_prefix("path:")) {
+        return rest.to_string();
+    }
+    if let Ok(list) = vfs.store().list() {
+        if let Some(obj) = list.into_iter().find(|obj| obj.id == id) {
+            return obj.path;
+        }
+    }
+    String::new()
 }
 
 fn ok() -> Reply {
     Reply {
         ok: true,
         error: None,
+        code: None,
         entries: None,
-        data_b64: None,
+        entry: None,
+        file: None,
+        cursor: None,
+        deleted: None,
     }
+}
+
+fn fail(detail: &str) -> Reply {
+    fail_detail("request", detail)
 }
 
 fn fail_detail(op: &str, detail: &str) -> Reply {
     let reply = fail_reply(detail);
-    eprintln!(
-        "File Provider {op} failed: {}",
-        reply.error.as_deref().unwrap_or(detail)
-    );
+    let logged = reply.error.as_deref().unwrap_or(detail);
+    tessera_model::log_line(&format!("Drive {op} failed: {logged}"));
     Reply {
         ok: reply.ok,
         error: reply.error,
+        code: Some(format!("{:?}", crate::macos_proto::map_provider_error(detail))),
         entries: None,
-        data_b64: None,
+        entry: None,
+        file: None,
+        cursor: None,
+        deleted: None,
     }
 }
 
@@ -230,27 +368,72 @@ fn helper_path() -> Option<PathBuf> {
 /// Register the File Provider domain with the system. Unsigned CI builds
 /// cannot add a domain; the caller shows a plain-language note instead.
 pub fn register_domain() -> Result<(), String> {
-    run_domain_helper(false)
+    run_domain_helper(&[])
 }
 
 /// Remove the File Provider domain when Drive is turned off.
 pub fn unregister_domain() -> Result<(), String> {
-    run_domain_helper(true)
+    run_domain_helper(&["remove"])
 }
 
-fn run_domain_helper(remove: bool) -> Result<(), String> {
+pub fn user_visible_path() -> Option<PathBuf> {
+    helper_stdout(&["url"]).and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    })
+}
+
+pub fn signal_enumerator() {
+    let _ = helper_stdout(&["signal"]);
+}
+
+fn helper_stdout(args: &[&str]) -> Option<String> {
+    let helper = helper_path()?;
+    if !helper.exists() {
+        return None;
+    }
+    let output = std::process::Command::new(helper).args(args).output().ok()?;
+    if !output.stderr.is_empty() {
+        tessera_model::log_line(&format!(
+            "Drive helper: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+fn run_domain_helper(args: &[&str]) -> Result<(), String> {
     let helper = helper_path();
     let helper_present = helper.as_ref().is_some_and(|path| path.exists());
     let mut helper_ok = None;
     if helper_present {
         if let Some(helper) = helper.as_ref() {
-            let mut command = std::process::Command::new(helper);
-            if remove {
-                command.arg("remove");
+            let output = std::process::Command::new(helper).args(args).output();
+            match output {
+                Ok(out) => {
+                    if !out.stderr.is_empty() {
+                        tessera_model::log_line(&format!(
+                            "Drive helper: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    helper_ok = Some(out.status.success());
+                }
+                Err(err) => {
+                    tessera_model::log_line(&format!("Drive helper could not start: {err}"));
+                    helper_ok = Some(false);
+                }
             }
-            helper_ok = Some(command.status().map(|out| out.success()).unwrap_or(false));
         }
-        if remove {
+        if args.contains(&"remove") {
             return if helper_ok == Some(true) {
                 Ok(())
             } else {
@@ -259,7 +442,7 @@ fn run_domain_helper(remove: bool) -> Result<(), String> {
         }
         return registration_result(interpret_registration(true, helper_ok, false, ""));
     }
-    if remove {
+    if args.contains(&"remove") {
         return Ok(());
     }
     let status = std::process::Command::new("pluginkit")
@@ -270,9 +453,9 @@ fn run_domain_helper(remove: bool) -> Result<(), String> {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() {
-                eprintln!(
-                    "File Provider registration helper is missing and pluginkit failed: {stderr}"
-                );
+                tessera_model::log_line(&format!(
+                    "Drive registration helper is missing and the plugin query failed: {stderr}"
+                ));
             }
             registration_result(interpret_registration(
                 false,
@@ -282,7 +465,9 @@ fn run_domain_helper(remove: bool) -> Result<(), String> {
             ))
         }
         Err(err) => {
-            eprintln!("File Provider registration could not query pluginkit: {err}");
+            tessera_model::log_line(&format!(
+                "Drive registration could not query installed plugins: {err}"
+            ));
             registration_result(RegisterDecision::NeedsApproval)
         }
     }

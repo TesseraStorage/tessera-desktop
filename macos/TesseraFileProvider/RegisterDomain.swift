@@ -5,24 +5,90 @@ let domain = NSFileProviderDomain(
     identifier: NSFileProviderDomainIdentifier("storage.tessera.desktop.drive"),
     displayName: "Tessera"
 )
-let removing = CommandLine.arguments.dropFirst().contains("remove")
-let group = DispatchGroup()
-group.enter()
-var failed = false
-if removing {
-    NSFileProviderManager.remove(domain) { error in
-        if error != nil {
-            failed = true
-        }
-        group.leave()
-    }
-} else {
-    NSFileProviderManager.add(domain) { error in
-        if error != nil {
-            failed = true
-        }
-        group.leave()
+let args = Array(CommandLine.arguments.dropFirst())
+let removing = args.contains("remove")
+let wantsURL = args.contains("url")
+let wantsSignal = args.contains("signal")
+
+func logError(_ error: Error) {
+    let ns = error as NSError
+    let line = "\(ns.domain) \(ns.code) \(ns.localizedDescription)\n"
+    if let data = line.data(using: .utf8) {
+        FileHandle.standardError.write(data)
     }
 }
-_ = group.wait(timeout: .now() + 15)
-exit(failed ? 1 : 0)
+
+func alreadyExists(_ error: Error) -> Bool {
+    let text = (error as NSError).localizedDescription.lowercased()
+    return text.contains("already exists") || text.contains("already added") || text.contains("domain exists")
+}
+
+func waitFor(_ work: (@escaping (Error?) -> Void) -> Void) -> Bool {
+    let group = DispatchGroup()
+    group.enter()
+    var failed = false
+    work { error in
+        if let error {
+            if alreadyExists(error) {
+                failed = false
+            } else {
+                logError(error)
+                failed = true
+            }
+        }
+        group.leave()
+    }
+    let finished = group.wait(timeout: .now() + 15) == .success
+    if !finished {
+        let line = "The Finder drive did not finish in time.\n"
+        if let data = line.data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+        exit(1)
+    }
+    return !failed
+}
+
+if wantsURL {
+    guard let manager = NSFileProviderManager(for: domain) else {
+        exit(1)
+    }
+    let group = DispatchGroup()
+    group.enter()
+    var printed = false
+    manager.getUserVisibleURL(for: .rootContainer) { url, error in
+        if let error {
+            logError(error)
+        }
+        if let url {
+            print(url.path)
+            printed = true
+        }
+        group.leave()
+    }
+    if group.wait(timeout: .now() + 15) != .success || !printed {
+        exit(1)
+    }
+    exit(0)
+}
+
+if wantsSignal {
+    NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { error in
+        if let error {
+            logError(error)
+        }
+    }
+    exit(0)
+}
+
+let ok: Bool
+if removing {
+    ok = waitFor { done in
+        NSFileProviderManager.remove(domain, completionHandler: done)
+    }
+} else {
+    ok = waitFor { done in
+        NSFileProviderManager.add(domain, completionHandler: done)
+    }
+}
+exit(ok ? 0 : 1)

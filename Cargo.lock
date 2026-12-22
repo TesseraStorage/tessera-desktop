@@ -4523,6 +4523,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5087,6 +5097,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zbus",
+]
+
+[[package]]
 name = "tauri-runtime"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5209,7 +5235,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-billing"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5228,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-client"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -5252,20 +5278,23 @@ dependencies = [
 
 [[package]]
 name = "tessera-desktop"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "hostname",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "signal-hook",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tessera-billing",
  "tessera-client",
  "tessera-model",
@@ -5277,7 +5306,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-model"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -5302,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-vfs"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "chrono",

@@ -7,6 +7,16 @@ use std::path::PathBuf;
 
 use super::paths::LOCAL_TRASH_DIR;
 
+/// Recycle Bin API for a path. Directories must use DeleteDirectory.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn recycle_bin_method(is_dir: bool) -> &'static str {
+    if is_dir {
+        "DeleteDirectory"
+    } else {
+        "DeleteFile"
+    }
+}
+
 pub fn move_local_to_trash(abs: &Path, root: &Path) -> std::io::Result<()> {
     if !abs.exists() {
         return Ok(());
@@ -106,10 +116,13 @@ fn windows_trash(abs: &Path) -> std::io::Result<()> {
         .args([
             "-NoProfile",
             "-Command",
-            &format!(
-                "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{}','OnlyErrorDialogs','SendToRecycleBin')",
-                abs.display().to_string().replace('\'', "''")
-            ),
+            &{
+                let method = recycle_bin_method(abs.is_dir());
+                format!(
+                    "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::{method}('{}','OnlyErrorDialogs','SendToRecycleBin')",
+                    abs.display().to_string().replace('\'', "''")
+                )
+            },
         ])
         .status()?;
     if status.success() && !abs.exists() {
@@ -145,4 +158,15 @@ fn move_to_staging_trash(abs: &Path, root: &Path) -> std::io::Result<()> {
 
 fn uuid_short() -> String {
     format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) % 0xffff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recycle_bin_method;
+
+    #[test]
+    fn directories_use_delete_directory() {
+        assert_eq!(recycle_bin_method(true), "DeleteDirectory");
+        assert_eq!(recycle_bin_method(false), "DeleteFile");
+    }
 }
