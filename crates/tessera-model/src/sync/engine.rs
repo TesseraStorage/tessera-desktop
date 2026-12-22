@@ -951,6 +951,7 @@ impl<'a> SyncEngine<'a> {
                     self.uploads_paused = true;
                     self.pause_reason = LOW_BALANCE_PAUSE.into();
                     res.skipped += 1;
+                    self.note_transfer_finish(op, false, &err.to_string());
                     done = done.saturating_add(1);
                     self.report_progress(done, total);
                     continue;
@@ -1075,6 +1076,16 @@ impl<'a> SyncEngine<'a> {
             let Some(lf) = self.local_file_for(path).cloned() else {
                 res.errors.push(format!("{path}: local file disappeared"));
                 res.failures.push(file_failure_line(path));
+                self.note_transfer_finish(
+                    &Op {
+                        kind: OpKind::Upload,
+                        path: path.clone(),
+                        extra: String::new(),
+                        size: 0,
+                    },
+                    false,
+                    "local file disappeared",
+                );
                 continue;
             };
             reqs.push(UploadRequest {
@@ -1093,15 +1104,27 @@ impl<'a> SyncEngine<'a> {
         }
         let outcomes = self.store.upload_batch(&reqs).await;
         if outcomes.len() != reqs.len() {
+            for (path, lf) in &locals {
+                self.note_transfer_finish(
+                    &Op {
+                        kind: OpKind::Upload,
+                        path: path.clone(),
+                        extra: String::new(),
+                        size: lf.size,
+                    },
+                    false,
+                    "The upload could not finish. Try again.",
+                );
+            }
             return Err(SyncStoreError::Message(
                 "The upload could not finish. Try again.".into(),
             ));
         }
         let mut first_error = None;
-        for ((path, lf), outcome) in locals.into_iter().zip(outcomes) {
+        for (index, ((path, lf), outcome)) in locals.iter().zip(outcomes).enumerate() {
             match outcome {
                 Ok(info) => {
-                    let ent = self.state.entry(&path);
+                    let ent = self.state.entry(path);
                     ent.base_sha256 = lf.hash.clone();
                     ent.object_id = info.object_id.clone();
                     ent.remote_path = info.path.clone();
@@ -1109,7 +1132,7 @@ impl<'a> SyncEngine<'a> {
                     ent.mtime = Some(lf.mtime);
                     ent.deleted_local = false;
                     ent.deleted_remote = false;
-                    self.state.apply_remote_event(&path, &info);
+                    self.state.apply_remote_event(path, &info);
                     res.uploaded += 1;
                     self.note_transfer_finish(
                         &Op {
@@ -1124,10 +1147,22 @@ impl<'a> SyncEngine<'a> {
                 }
                 Err(err) => {
                     if err.is_payment_required() {
+                        for (open_path, open_lf) in locals.iter().skip(index) {
+                            self.note_transfer_finish(
+                                &Op {
+                                    kind: OpKind::Upload,
+                                    path: open_path.clone(),
+                                    extra: String::new(),
+                                    size: open_lf.size,
+                                },
+                                false,
+                                &err.to_string(),
+                            );
+                        }
                         return Err(err);
                     }
                     res.errors.push(format!("{path}: {err}"));
-                    res.failures.push(file_failure_line(&path));
+                    res.failures.push(file_failure_line(path));
                     self.note_transfer_finish(
                         &Op {
                             kind: OpKind::Upload,
@@ -2118,5 +2153,84 @@ mod engine_tests {
         let ticks = ticks.lock().unwrap().clone();
         assert!(ticks.iter().any(|(_, total)| *total >= 2));
         assert!(ticks.iter().any(|(done, total)| *done == *total && *total >= 2));
+    }
+
+    fn unfinished_transfer_paths(events: &[SyncTransfer]) -> Vec<String> {
+        let mut started = std::collections::HashSet::new();
+        let mut finished = std::collections::HashSet::new();
+        for event in events {
+            if event.done {
+                finished.insert(event.path.clone());
+            } else {
+                started.insert(event.path.clone());
+            }
+        }
+        started.difference(&finished).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn packed_upload_failures_finalize_every_started_transfer() {
+        async fn run_case(
+            setup: impl FnOnce(&MemSyncStore, &std::path::Path),
+        ) -> Vec<SyncTransfer> {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"aaaa").unwrap();
+            std::fs::write(dir.path().join("b.txt"), b"bbbb").unwrap();
+            let store = MemSyncStore::new();
+            setup(&store, dir.path());
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&events);
+            let mut engine =
+                SyncEngine::new(cfg_at(dir.path()), SyncState::new("root"), &store, "testhost".into());
+            engine.transfer = Some(std::sync::Arc::new(move |event| {
+                seen.lock().unwrap().push(event);
+            }));
+            engine.scan_local().unwrap();
+            let _ = engine
+                .apply(vec![
+                    Op {
+                        kind: OpKind::Upload,
+                        path: "a.txt".into(),
+                        extra: String::new(),
+                        size: 4,
+                    },
+                    Op {
+                        kind: OpKind::Upload,
+                        path: "b.txt".into(),
+                        extra: String::new(),
+                        size: 4,
+                    },
+                ])
+                .await;
+            let captured = events.lock().unwrap().clone();
+            captured
+        }
+
+        let vanished = run_case(|_store, dir| {
+            std::fs::remove_file(dir.join("b.txt")).unwrap();
+        })
+        .await;
+        assert!(
+            unfinished_transfer_paths(&vanished).is_empty(),
+            "missing local file left transfers running: {vanished:?}"
+        );
+
+        let paused = run_case(|store, _dir| {
+            store.set_blocked(true);
+        })
+        .await;
+        assert!(
+            unfinished_transfer_paths(&paused).is_empty(),
+            "low-balance pause left transfers running: {paused:?}"
+        );
+
+        let short = run_case(|store, _dir| {
+            store.set_short_batch(true);
+        })
+        .await;
+        assert!(
+            unfinished_transfer_paths(&short).is_empty(),
+            "whole-batch error left transfers running: {short:?}"
+        );
     }
 }

@@ -114,6 +114,7 @@ struct MemInner {
     events: Vec<SyncEvent>,
     fail_list: bool,
     fail_download: bool,
+    short_batch: bool,
 }
 
 #[cfg(test)]
@@ -135,6 +136,7 @@ impl MemSyncStore {
                 events: Vec::new(),
                 fail_list: false,
                 fail_download: false,
+                short_batch: false,
             }),
         }
     }
@@ -149,6 +151,10 @@ impl MemSyncStore {
 
     pub fn set_fail_download(&self, fail: bool) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).fail_download = fail;
+    }
+
+    pub fn set_short_batch(&self, short: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).short_batch = short;
     }
 
     pub fn put(&self, remote_path: &str, content: &str, machine: &str, mtime: DateTime<Utc>) -> PathInfo {
@@ -251,6 +257,17 @@ impl SyncStore for MemSyncStore {
         }
         let mtime = req.mtime.unwrap_or_else(Utc::now);
         Ok(inner.put_locked(&req.rel_path, &data, "testhost", mtime))
+    }
+
+    async fn upload_batch(&self, reqs: &[UploadRequest]) -> Vec<Result<PathInfo, SyncStoreError>> {
+        if self.inner.lock().unwrap_or_else(|e| e.into_inner()).short_batch {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.upload(req.clone()).await);
+        }
+        out
     }
 
     async fn download(&self, info: &PathInfo, dest: &Path) -> Result<i64, SyncStoreError> {
