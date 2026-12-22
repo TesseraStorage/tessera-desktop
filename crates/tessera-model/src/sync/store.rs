@@ -957,7 +957,7 @@ mod catalog_wait_tests {
     async fn folder_sync_waits_for_the_engine_catalog_instead_of_listing_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open(&dir.path().join("library.db")).unwrap());
-        db.catalog_gate().begin();
+        let gate_gen = db.catalog_gate().begin();
         let store = Arc::new(CountingStore {
             lists: AtomicUsize::new(0),
         });
@@ -982,7 +982,7 @@ mod catalog_wait_tests {
         })
         .unwrap();
         db.set_meta("objects_cursor", "done-token").unwrap();
-        db.catalog_gate().end();
+        db.catalog_gate().end(gate_gen);
         let snapshot = waiter.await.unwrap().unwrap().expect("seeded catalog");
         assert_eq!(snapshot.1, "done-token");
         assert!(snapshot.0.contains_key("notes.txt"));

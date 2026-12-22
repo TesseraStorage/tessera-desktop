@@ -200,6 +200,18 @@ impl DriveSupervisor {
         Ok(self.status())
     }
 
+    /// Reload the mounted Drive tree from the local catalog and, on macOS,
+    /// ask Finder to read the folder again.
+    pub fn refresh_catalog(&self) {
+        if let Some(vfs) = self.vfs.lock().clone() {
+            let _ = vfs.reload();
+        }
+        #[cfg(target_os = "macos")]
+        if self.mounted.lock().is_some() {
+            crate::macos::signal_enumerator();
+        }
+    }
+
     pub fn set_cache_limit(&self, bytes: u64) {
         *self.cache_limit.lock() = bytes.max(1);
         if let Some(vfs) = self.vfs.lock().as_ref() {

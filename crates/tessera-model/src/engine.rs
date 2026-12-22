@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -219,6 +219,54 @@ struct Control {
 type GateRefresh = Arc<dyn Fn() -> BoxFuture<'static, Option<TransferGate>> + Send + Sync>;
 type RefreshWait = watch::Receiver<Option<Result<(), String>>>;
 
+struct RefreshSlot {
+    id: u64,
+    rx: RefreshWait,
+}
+
+struct RefreshLeaderGuard {
+    flight: Arc<Mutex<Option<RefreshSlot>>>,
+    db: Arc<Database>,
+    id: u64,
+    gate_gen: u64,
+    tx: watch::Sender<Option<Result<(), String>>>,
+    finished: bool,
+}
+
+impl RefreshLeaderGuard {
+    fn finish(&mut self, result: &Result<(), EngineError>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let shared = result.as_ref().map(|_| ()).map_err(|err| err.to_string());
+        let _ = self.tx.send(Some(shared));
+        self.clear_slot();
+        self.db.catalog_gate().end(self.gate_gen);
+    }
+
+    fn clear_slot(&self) {
+        let mut slot = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(|current| current.id) == Some(self.id) {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for RefreshLeaderGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let _ = self.tx.send(Some(Err(
+            "Couldn't load your files. Try again.".into(),
+        )));
+        self.clear_slot();
+        self.db.catalog_gate().end(self.gate_gen);
+        self.finished = true;
+    }
+}
+
 pub struct Engine {
     db: Arc<Database>,
     store: Arc<dyn ObjectStore>,
@@ -231,7 +279,8 @@ pub struct Engine {
     stop: CancellationToken,
     parallel: Mutex<usize>,
     /// In-flight catalog catch-up. Concurrent callers join this instead of starting another listing.
-    refresh_flight: tokio::sync::Mutex<Option<RefreshWait>>,
+    refresh_flight: Arc<Mutex<Option<RefreshSlot>>>,
+    refresh_ids: AtomicU64,
     catalog_progress: Mutex<Option<CatalogProgressFn>>,
     /// When set, queued uploads wait so Optimize storage can rewrite files.
     hold_uploads: AtomicBool,
@@ -253,7 +302,8 @@ impl Engine {
             notify: Notify::new(),
             stop: CancellationToken::new(),
             parallel: Mutex::new(3),
-            refresh_flight: tokio::sync::Mutex::new(None),
+            refresh_flight: Arc::new(Mutex::new(None)),
+            refresh_ids: AtomicU64::new(1),
             catalog_progress: Mutex::new(None),
             hold_uploads: AtomicBool::new(false),
         })
@@ -666,10 +716,14 @@ impl Engine {
 
     pub async fn refresh(&self) -> Result<(), EngineError> {
         loop {
-            let mut slot = self.refresh_flight.lock().await;
-            if let Some(rx) = slot.as_ref() {
-                let mut rx = rx.clone();
-                drop(slot);
+            let waiting = {
+                let slot = self
+                    .refresh_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slot.as_ref().map(|current| (current.id, current.rx.clone()))
+            };
+            if let Some((id, mut rx)) = waiting {
                 loop {
                     if let Some(result) = rx.borrow().clone() {
                         return result.map_err(|message| {
@@ -677,43 +731,63 @@ impl Engine {
                         });
                     }
                     if rx.changed().await.is_err() {
+                        let mut slot = self
+                            .refresh_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().map(|current| current.id) == Some(id) {
+                            *slot = None;
+                        }
                         break;
                     }
                 }
                 continue;
             }
             let (tx, rx) = watch::channel(None);
-            *slot = Some(rx);
-            drop(slot);
+            let id = self.refresh_ids.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut slot = self
+                    .refresh_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.is_some() {
+                    continue;
+                }
+                *slot = Some(RefreshSlot { id, rx });
+            }
+            let gate_gen = self.db.catalog_gate().begin();
+            let mut guard = RefreshLeaderGuard {
+                flight: Arc::clone(&self.refresh_flight),
+                db: Arc::clone(&self.db),
+                id,
+                gate_gen,
+                tx,
+                finished: false,
+            };
             let result = self.refresh_once().await;
-            let shared = result.as_ref().map(|_| ()).map_err(|err| err.to_string());
-            let _ = tx.send(Some(shared));
-            *self.refresh_flight.lock().await = None;
+            guard.finish(&result);
             return result;
         }
     }
 
     async fn refresh_once(&self) -> Result<(), EngineError> {
-        self.db.catalog_gate().begin();
         let result = self.refresh_pages().await;
         let loaded = self.db.objects().map(|rows| rows.len()).unwrap_or(0);
         self.emit_catalog_progress(loaded, 0, true);
-        self.db.catalog_gate().end();
         result
     }
 
     async fn refresh_pages(&self) -> Result<(), EngineError> {
         let cursor = self.db.meta("objects_cursor")?;
-        let full = cursor.as_deref().map(str::trim).unwrap_or("").is_empty();
-        let start_ids: HashSet<String> = if full {
-            self.db
-                .objects()?
-                .into_iter()
-                .map(|row| row.object_id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let start_ids: HashSet<String> = self
+            .db
+            .objects()?
+            .into_iter()
+            .map(|row| row.object_id)
+            .collect();
+        let full_listing = Arc::new(AtomicBool::new(
+            cursor.as_deref().map(str::trim).unwrap_or("").is_empty(),
+        ));
         let seen_live = Arc::new(Mutex::new(HashSet::<String>::new()));
         let db = Arc::clone(&self.db);
         let progress = self
@@ -722,7 +796,11 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let seen_for_page = Arc::clone(&seen_live);
+        let full_for_page = Arc::clone(&full_listing);
         let on_page = Arc::new(move |page: CatalogPage| {
+            if page.full {
+                full_for_page.store(true, Ordering::SeqCst);
+            }
             db.apply_remote_changes(page.upserts.clone(), &page.deleted)
                 .map_err(|err| StoreError::Message(err.to_string()))?;
             {
@@ -755,7 +833,7 @@ impl Engine {
                     err.raw(),
                 ))
             })?;
-        if full {
+        if full_listing.load(Ordering::SeqCst) {
             let live = seen_live.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let extras: Vec<String> = start_ids
                 .into_iter()
@@ -2659,6 +2737,68 @@ mod tests {
         b.await.unwrap().unwrap();
         assert_eq!(store.stream_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dropped_leader_refresh_does_not_wedge_later_refreshes() {
+        let store = Arc::new(StreamStore::new(vec![
+            page(
+                1,
+                vec![sample_record("a", "one.txt", "2026-01-01T00:00:00Z")],
+                vec![],
+                "c1",
+                false,
+                true,
+            ),
+            page(
+                2,
+                vec![sample_record("b", "two.txt", "2026-01-02T00:00:00Z")],
+                vec![],
+                "c2",
+                true,
+                true,
+            ),
+        ]));
+        store.hold.store(true, Ordering::SeqCst);
+        let (engine, _dir) = engine_with(store.clone());
+        let first = engine.clone();
+        let task = tokio::spawn(async move { first.refresh().await });
+        store.hold_after_first.notified().await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !engine.db.catalog_gate().is_active(),
+            "a dropped listing must release folder sync"
+        );
+        store.hold.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), engine.refresh())
+            .await
+            .expect("a later refresh must not spin after the leader was dropped")
+            .unwrap();
+        assert_eq!(engine.db.objects().unwrap().len(), 2);
+        assert!(!engine.db.catalog_gate().is_active());
+    }
+
+    #[tokio::test]
+    async fn unparsable_cursor_still_cleans_unseen_rows_after_a_full_listing() {
+        let store = Arc::new(StreamStore::new(vec![page(
+            1,
+            vec![sample_record("keep", "keep.txt", "2026-01-02T00:00:00Z")],
+            vec![],
+            "c1",
+            true,
+            true,
+        )]));
+        let (engine, _dir) = engine_with(store);
+        engine
+            .db
+            .upsert_object(sample_record("gone", "gone.txt", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        engine.db.set_meta("objects_cursor", "%%%bad%%%").unwrap();
+        engine.refresh().await.unwrap();
+        let rows = engine.db.objects().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].object_id, "keep");
     }
 
     #[tokio::test]

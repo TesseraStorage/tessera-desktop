@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
@@ -18,16 +18,24 @@ use crate::catalog::{assign_versions, ObjectKind, ObjectRecord};
 #[derive(Default)]
 pub struct CatalogGate {
     active: AtomicUsize,
+    generation: AtomicU64,
     notify: Notify,
 }
 
 impl CatalogGate {
-    pub fn begin(&self) {
+    pub fn begin(&self) -> u64 {
         self.active.fetch_add(1, Ordering::SeqCst);
+        self.generation.load(Ordering::SeqCst)
     }
 
-    pub fn end(&self) {
+    pub fn end(&self, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
         loop {
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
             let current = self.active.load(Ordering::SeqCst);
             if current == 0 {
                 self.notify.notify_waiters();
@@ -47,8 +55,13 @@ impl CatalogGate {
     }
 
     pub fn reset(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.active.store(0, Ordering::SeqCst);
         self.notify.notify_waiters();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub fn is_active(&self) -> bool {
@@ -797,6 +810,19 @@ mod tests {
             Some("saved-cursor")
         );
         assert_eq!(db.meta("account_id").unwrap().as_deref(), Some("acct-a"));
+    }
+
+    #[test]
+    fn catalog_gate_ignores_end_from_an_older_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let old = db.catalog_gate().begin();
+        db.catalog_gate().reset();
+        let current = db.catalog_gate().begin();
+        db.catalog_gate().end(old);
+        assert!(db.catalog_gate().is_active());
+        db.catalog_gate().end(current);
+        assert!(!db.catalog_gate().is_active());
     }
 
     #[test]

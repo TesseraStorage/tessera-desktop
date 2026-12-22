@@ -21,7 +21,7 @@ import { acceptFileDrop, dropClientPoint, dropPlatform, externalDropAllowed, rea
 import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
 import { plainTransferError, shown } from "../plain";
-import { entriesAfterFailure, filesLoadError, filesLoadingCopy, filesSyncBanner } from "../filesLoad";
+import { browseResultIsCurrent, entriesAfterFailure, filesLoadError, filesLoadingCopy, filesSyncBanner, keepRefreshError } from "../filesLoad";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
 function detailsShown(settings: Settings): boolean {
@@ -63,7 +63,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   prefixRef.current = prefix;
   const uploadRef = useRef<(paths: string[], dest?: string) => void>(() => undefined);
   const internalDrag = useRef(false);
-  const [error, setError] = useState<string | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [naming, setNaming] = useState(false);
   const [folderName, setFolderName] = useState("");
@@ -75,14 +74,21 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [activity, setActivity] = useState<{ label: string; done: number; total: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [catalogLoaded, setCatalogLoaded] = useState(0);
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [browseError, setBrowseError] = useState<string | null>(null);
   const pendingHide = useRef<Set<string>>(new Set());
   const busy = useRef(false);
   const catchUpBusy = useRef(false);
   const loadBusy = useRef(false);
   const loadQueued = useRef(false);
+  const loadSeq = useRef(0);
   const loadRef = useRef<() => Promise<void>>(async () => undefined);
+  const error = keepRefreshError(refreshError, browseError);
 
   const load = useCallback(async () => {
+    const requestId = ++loadSeq.current;
+    const requestPrefix = prefix;
     if (loadBusy.current) {
       loadQueued.current = true;
       return;
@@ -90,13 +96,19 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     loadBusy.current = true;
     try {
       const next = await browse(prefix, query, sort);
+      if (!browseResultIsCurrent(requestId, loadSeq.current, requestPrefix, prefixRef.current)) {
+        return;
+      }
       const hidden = pendingHide.current;
       const visible = hidden.size ? next.filter((entry) => !hidden.has(entry.path)) : next;
       setEntries(foldersAboveFiles(visible));
-      setError(null);
+      setBrowseError(null);
     } catch (err) {
+      if (!browseResultIsCurrent(requestId, loadSeq.current, requestPrefix, prefixRef.current)) {
+        return;
+      }
       setEntries((current) => entriesAfterFailure(current));
-      setError(filesLoadError(err));
+      setBrowseError(filesLoadError(err));
     } finally {
       loadBusy.current = false;
       if (loadQueued.current) {
@@ -126,11 +138,13 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     setSyncing(true);
     try {
       await invoke("refresh");
+      setRefreshError(null);
     } catch (err) {
       setEntries((current) => entriesAfterFailure(current));
-      setError(filesLoadError(err));
+      setRefreshError(filesLoadError(err));
     } finally {
       setSyncing(false);
+      setCatalogReady(true);
       catchUpBusy.current = false;
     }
     await loadRef.current();
@@ -138,7 +152,8 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }, []);
 
   const retryLoad = useCallback(() => {
-    setError(null);
+    setRefreshError(null);
+    setBrowseError(null);
     void catchUp();
   }, [catchUp]);
 
@@ -809,19 +824,19 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           </div>
         )}
         {error && (
-          <p className="error">
-            {error}{" "}
+          <div className="banner" role="alert">
+            <p>{error}</p>
             <button className="btn" type="button" onClick={retryLoad}>Retry</button>
-          </p>
-        )}
-        {filesSyncBanner({ entries, syncing, loaded: catalogLoaded }) && (
-          <div className="banner progress" role="status">
-            <Loader2 size={16} className="spin" />
-            <p>{filesSyncBanner({ entries, syncing, loaded: catalogLoaded })}</p>
           </div>
         )}
-        {filesLoadingCopy({ entries, syncing, loaded: catalogLoaded }) && (
-          <p className="lede">{filesLoadingCopy({ entries, syncing, loaded: catalogLoaded })}</p>
+        {filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
+          <div className="banner progress" role="status">
+            <Loader2 size={16} className="spin" />
+            <p>{filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
+          </div>
+        )}
+        {filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
+          <p className="lede">{filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
         )}
         {entries?.length === 0 && !activity && !syncing && !error && (
           <div className="empty">

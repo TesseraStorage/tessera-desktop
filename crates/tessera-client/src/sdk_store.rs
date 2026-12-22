@@ -311,6 +311,8 @@ impl ObjectStore for SdkStore {
             .map(|cursor| cursor_token(cursor.after, &cursor.id))
             .or(cursor.clone());
         let mut loaded = 0usize;
+        let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
         let finished = for_each_listing_page(
             start,
             |next| {
@@ -318,14 +320,12 @@ impl ObjectStore for SdkStore {
                 async move { sdk.object_events(next, Some(100)).await }
             },
             |page, events| {
-                let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
-                let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
                 fold_listing_events(events, &mut live, &mut deleted);
-                let settled = settle_listing(live, deleted);
+                let settled = settle_listing(live.clone(), deleted.clone());
                 if let Some(last) = events.last() {
                     mark = Some(cursor_token(last.updated_at, &last.id));
                 }
-                loaded = loaded.saturating_add(settled.live.len());
+                loaded = settled.live.len();
                 on_page(CatalogPage {
                     upserts: settled.live,
                     deleted: settled.deleted,
@@ -1196,6 +1196,27 @@ mod tests {
         assert!(err.raw().contains("timed out"));
     }
 
+    fn settle_stream_pages(
+        pages: Vec<Vec<tessera_storage::ObjectEvent>>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut last = EventPage {
+            live: Vec::new(),
+            deleted: Vec::new(),
+            cursor: None,
+        };
+        for page in pages {
+            fold_listing_events(&page, &mut live, &mut deleted);
+            last = settle_listing(live.clone(), deleted.clone());
+        }
+        let mut live_ids: Vec<String> = last.live.into_iter().map(|row| row.object_id).collect();
+        live_ids.sort();
+        let mut deleted_ids = last.deleted;
+        deleted_ids.sort();
+        (live_ids, deleted_ids)
+    }
+
     fn fold_across_pages(
         pages: Vec<Vec<tessera_storage::ObjectEvent>>,
     ) -> (Vec<String>, Vec<String>) {
@@ -1248,6 +1269,23 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         event
+    }
+
+    #[test]
+    fn same_timestamp_delete_then_live_on_the_next_page_stays_deleted() {
+        let stamp = "2026-01-02T00:00:00Z";
+        let mut gone = fake_event(3);
+        gone.deleted = true;
+        gone.updated_at = DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = live_event(3, "notes.txt", stamp);
+        let (live, deleted) = fold_across_pages(vec![vec![gone.clone()], vec![created.clone()]]);
+        assert!(live.is_empty());
+        assert_eq!(deleted.len(), 1);
+        let (stream_live, stream_deleted) = settle_stream_pages(vec![vec![gone], vec![created]]);
+        assert!(stream_live.is_empty());
+        assert_eq!(stream_deleted.len(), 1);
     }
 
     #[test]
