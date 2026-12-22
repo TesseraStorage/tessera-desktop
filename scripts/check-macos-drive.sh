@@ -23,10 +23,14 @@ MH_CIGAM_64 = 0xCFFAEDFE
 FAT_MAGIC = 0xCAFEBABE
 FAT_CIGAM = 0xBEBAFECA
 LC_SYMTAB = 0x2
+LC_DYSYMTAB = 0xB
 LC_SEGMENT_64 = 0x19
 LC_MAIN = 0x80000028
 N_TYPE = 0x0E
 N_SECT = 0x0E
+S_SYMBOL_STUBS = 0x8
+INDIRECT_SYMBOL_LOCAL = 0x80000000
+INDIRECT_SYMBOL_ABS = 0x40000000
 
 def u32(buf, off, be=False):
     return struct.unpack_from(">I" if be else "<I", buf, off)[0]
@@ -45,6 +49,12 @@ def slices(buf):
         return out
     return [buf]
 
+def symbol_name(buf, stroff, n_strx):
+    if n_strx == 0:
+        return b""
+    end = buf.find(b"\x00", stroff + n_strx)
+    return buf[stroff + n_strx:end]
+
 def check_slice(buf):
     magic = struct.unpack_from("<I", buf, 0)[0]
     if magic == MH_CIGAM_64:
@@ -55,37 +65,81 @@ def check_slice(buf):
     off = 32
     entryoff = None
     symoff = nsyms = stroff = None
-    text_vmaddr = text_fileoff = None
+    indirectsymoff = nindirectsyms = None
+    segments = []
+    sections = []
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", buf, off)
         if cmd == LC_MAIN:
             entryoff = struct.unpack_from("<Q", buf, off + 8)[0]
         elif cmd == LC_SYMTAB:
             symoff, nsyms, stroff, _strsize = struct.unpack_from("<IIII", buf, off + 8)
+        elif cmd == LC_DYSYMTAB:
+            indirectsymoff, nindirectsyms = struct.unpack_from("<II", buf, off + 56)
         elif cmd == LC_SEGMENT_64:
-            name = buf[off + 8:off + 24].split(b"\x00", 1)[0]
             vmaddr, _vmsize, fileoff, _filesize = struct.unpack_from("<QQQQ", buf, off + 24)
-            if name == b"__TEXT":
-                text_vmaddr, text_fileoff = vmaddr, fileoff
+            nsects = struct.unpack_from("<I", buf, off + 64)[0]
+            segments.append((vmaddr, fileoff))
+            sect_off = off + 72
+            for _sect in range(nsects):
+                sectname = buf[sect_off:sect_off + 16].split(b"\x00", 1)[0]
+                addr, size = struct.unpack_from("<QQ", buf, sect_off + 32)
+                offset = struct.unpack_from("<I", buf, sect_off + 48)[0]
+                flags, reserved1, reserved2 = struct.unpack_from("<III", buf, sect_off + 64)
+                sections.append((sectname, addr, size, offset, flags, reserved1, reserved2))
+                sect_off += 80
         off += cmdsize
     if entryoff is None:
         raise SystemExit("File Provider binary is missing LC_MAIN")
-    if None in (symoff, nsyms, stroff, text_vmaddr, text_fileoff):
-        raise SystemExit("File Provider binary is missing symbols or the text segment")
-    found = None
+    if None in (symoff, nsyms, stroff):
+        raise SystemExit("File Provider binary is missing symbols")
+
+    def fileoff_for_addr(addr):
+        for sectname, sect_addr, size, offset, _flags, _r1, _r2 in sections:
+            if sect_addr <= addr < sect_addr + size:
+                return offset + (addr - sect_addr)
+        for vmaddr, fileoff in segments:
+            if vmaddr <= addr:
+                return fileoff + (addr - vmaddr)
+        return None
+
+    defined = None
+    found_symbol = False
     for i in range(nsyms):
         n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + i * 16)
-        if n_strx == 0:
+        if symbol_name(buf, stroff, n_strx) != b"_NSExtensionMain":
             continue
-        end = buf.find(b"\x00", stroff + n_strx)
-        name = buf[stroff + n_strx:end]
-        if name == b"_NSExtensionMain":
-            found = n_value
+        found_symbol = True
+        if (n_type & N_TYPE) == N_SECT:
+            defined = n_value
             break
-    if found is None:
+    if not found_symbol:
         raise SystemExit("File Provider binary is missing the extension entry point.")
-    fileoff = text_fileoff + (found - text_vmaddr)
-    if fileoff != entryoff:
+
+    candidates = set()
+    if defined is not None:
+        mapped = fileoff_for_addr(defined)
+        if mapped is not None:
+            candidates.add(mapped)
+    if indirectsymoff is not None and nindirectsyms:
+        symbols = []
+        for i in range(nsyms):
+            n_strx = struct.unpack_from("<I", buf, symoff + i * 16)[0]
+            symbols.append(symbol_name(buf, stroff, n_strx))
+        for sectname, addr, size, offset, flags, reserved1, reserved2 in sections:
+            if (flags & 0xFF) != S_SYMBOL_STUBS or reserved2 == 0:
+                continue
+            count = size // reserved2
+            for i in range(count):
+                index = reserved1 + i
+                if index >= nindirectsyms:
+                    continue
+                sym_index = struct.unpack_from("<I", buf, indirectsymoff + index * 4)[0]
+                if sym_index & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS):
+                    continue
+                if sym_index < len(symbols) and symbols[sym_index] == b"_NSExtensionMain":
+                    candidates.add(offset + i * reserved2)
+    if entryoff not in candidates:
         raise SystemExit(
             "File Provider LC_MAIN does not point at the extension entry point."
         )
