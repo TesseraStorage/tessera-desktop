@@ -81,18 +81,10 @@ fn rotate_if_needed(dir: &Path) {
 }
 
 fn redact(message: &str) -> String {
-    let lower = message.to_lowercase();
-    if lower.contains("recovery phrase")
-        || lower.contains("mnemonic")
-        || lower.contains("app_key")
-        || lower.contains("app key")
-        || lower.contains("authorization:")
-        || lower.contains("bearer ")
-    {
-        return "[redacted]".into();
-    }
+    let mut text = strip_query_strings(message);
+    text = redact_labeled_secrets(&text);
     let mut out = String::new();
-    for token in message.split_whitespace() {
+    for token in text.split_whitespace() {
         if looks_secret(token) {
             if !out.is_empty() {
                 out.push(' ');
@@ -106,19 +98,71 @@ fn redact(message: &str) -> String {
         }
     }
     if out.is_empty() {
-        message.to_string()
+        text
     } else {
         out
     }
 }
 
+fn strip_query_strings(message: &str) -> String {
+    let mut out = String::new();
+    let mut rest = message;
+    while let Some(index) = rest.find('?') {
+        let before = &rest[..index];
+        out.push_str(before);
+        let after = &rest[index + 1..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        if after[..end].contains('=') {
+            out.push_str("?[redacted]");
+            rest = &after[end..];
+        } else {
+            out.push('?');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_labeled_secrets(message: &str) -> String {
+    let lower = message.to_lowercase();
+    let labels = [
+        "recovery phrase",
+        "mnemonic",
+        "app_key",
+        "app key",
+        "authorization:",
+        "bearer ",
+        "api_key",
+        "api key",
+    ];
+    let mut cut = message.to_string();
+    for label in labels {
+        if let Some(index) = lower.find(label) {
+            let keep = index + label.len();
+            if keep <= cut.len() {
+                cut.truncate(keep);
+                cut.push_str(" [redacted]");
+                return cut;
+            }
+        }
+    }
+    cut
+}
+
 fn looks_secret(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    // Object ids are 64 hex chars and must stay in the log. Longer blobs and
+    // tokens with a known prefix are secrets.
+    if trimmed.len() > 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
     let lower = trimmed.to_lowercase();
-    lower.starts_with("sk-") || lower.contains("token=")
+    lower.starts_with("sk-")
+        || lower.contains("token=")
+        || lower.starts_with("bearer")
 }
 
 #[cfg(test)]
@@ -132,11 +176,17 @@ mod tests {
         log_line("Folder sync listing finished.");
         log_line("recovery phrase abandon abandon abandon");
         log_line("token=super-secret-value");
+        log_line("Sync listing step failed after 2s: HTTP 503 https://example.test/objects?sig=abc123&key=deadbeef");
+        log_line("object aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899 stayed listed");
         let text = read_log_text();
         assert!(text.contains("Folder sync listing finished."));
         assert!(text.contains("Tessera is ready."));
         assert!(!text.to_lowercase().contains("abandon"));
         assert!(!text.contains("super-secret-value"));
+        assert!(text.contains("HTTP 503"));
+        assert!(text.contains("?[redacted]"));
+        assert!(!text.contains("sig=abc123"));
+        assert!(text.contains("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"));
         assert!(dir.path().join("tessera.log").is_file());
         let first = text.lines().next().unwrap_or("");
         assert!(first.contains('T') && first.contains('Z'));

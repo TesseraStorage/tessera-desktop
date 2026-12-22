@@ -35,8 +35,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   onAccountRefresh: () => Promise<Account | null>;
 }) {
   const [prefix, setPrefixState] = useState(currentFolder);
-  const setPrefix = useCallback((next: string) => openFolder(next), []);
-  useEffect(() => watchFolder(() => setPrefixState(currentFolder())), []);
+  const setPrefix = useCallback((next: string) => {
+    openFolder(next);
+    setSelected([]);
+  }, []);
+  useEffect(() => watchFolder(() => {
+    setPrefixState(currentFolder());
+    setSelected([]);
+  }), []);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("name");
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -241,6 +247,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         event.preventDefault();
         setSelected(entries.map((entry) => entry.path));
       }
+      const modalOpen = menu !== null || naming || moving || uploadOpen || viewer !== null
+        || collision !== null
+        || document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop") !== null;
+      if (modalOpen) return;
       if (event.key === "Delete" || event.key === "Backspace") {
         if (selected.length) trash(selected);
       }
@@ -433,6 +443,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }
 
   const mediaItems = (entries ?? []).filter(isMedia);
+  useEffect(() => {
+    if (viewer === null) return;
+    if (!mediaItems[viewer]) setViewer(null);
+  }, [viewer, mediaItems]);
   const openMedia = useCallback(async (entry: Entry) => play(entry.object_id || ""), []);
 
   async function openEntry(entry: Entry) {

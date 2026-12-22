@@ -19,6 +19,71 @@ pub enum StoreError {
     Cancelled,
     #[error("{0}")]
     Message(String),
+    /// Window text plus the original client failure. Display stays the
+    /// plain sentence. Logs and sign-in checks use [`StoreError::raw`].
+    #[error("{ui}")]
+    Remote {
+        ui: String,
+        raw: String,
+        status: Option<u16>,
+    },
+}
+
+impl StoreError {
+    pub fn remote(ui: impl Into<String>, raw: impl Into<String>) -> Self {
+        let raw = raw.into();
+        let status = http_status_from_text(&raw);
+        Self::Remote {
+            ui: ui.into(),
+            raw,
+            status,
+        }
+    }
+
+    pub fn raw(&self) -> String {
+        match self {
+            Self::Cancelled => "cancelled".into(),
+            Self::Message(text) => text.clone(),
+            Self::Remote { raw, .. } => raw.clone(),
+        }
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Remote { status, raw, .. } => status.or_else(|| http_status_from_text(raw)),
+            Self::Message(text) => http_status_from_text(text),
+            Self::Cancelled => None,
+        }
+    }
+
+    pub fn is_auth(&self) -> bool {
+        if self.http_status() == Some(401) {
+            return true;
+        }
+        let lower = self.raw().to_lowercase();
+        lower.contains("unauthorized")
+            || lower.contains("http 401")
+            || lower.contains("status: 401")
+            || lower.contains("status\":401")
+            || lower.contains("not signed")
+            || (lower.contains("401") && (lower.contains("sign") || lower.contains("auth")))
+    }
+}
+
+pub fn http_status_from_text(text: &str) -> Option<u16> {
+    let lower = text.to_lowercase();
+    for needle in ["http ", "status: ", "status=", "status\":"] {
+        if let Some(index) = lower.find(needle) {
+            let after = lower[index + needle.len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = digits.parse::<u16>() {
+                if (100..600).contains(&code) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Turns a storage-client failure into a sentence the window can show.
@@ -406,7 +471,7 @@ pub fn strip_urls(text: &str) -> String {
 
 impl StoreError {
     pub fn is_payment_required(&self) -> bool {
-        let text = self.to_string().to_lowercase();
+        let text = format!("{} {}", self, self.raw()).to_lowercase();
         text.contains("402")
             || text.contains("insufficient balance")
             || text.contains("payment required")
@@ -562,7 +627,7 @@ pub trait ObjectStore: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{plain_blocked, plain_upload_error, plain_window_error};
+    use super::{plain_blocked, plain_upload_error, plain_window_error, StoreError, LIST_FAILED_MESSAGE};
 
     #[test]
     fn a_blocked_transfer_keeps_the_reason_and_drops_the_address() {
@@ -772,5 +837,17 @@ mod tests {
         assert!(!listed.contains("404"));
         assert!(!listed.to_lowercase().contains("http"));
         assert!(!listed.to_lowercase().contains("api"));
+    }
+
+    #[test]
+    fn remote_errors_keep_status_for_sign_in_checks() {
+        let err = StoreError::remote(
+            LIST_FAILED_MESSAGE,
+            "app error: indexd responded with an error: HTTP 401 expired",
+        );
+        assert_eq!(err.to_string(), LIST_FAILED_MESSAGE);
+        assert!(err.is_auth());
+        assert_eq!(err.http_status(), Some(401));
+        assert!(err.raw().contains("HTTP 401"));
     }
 }

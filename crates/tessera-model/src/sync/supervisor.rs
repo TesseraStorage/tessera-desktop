@@ -102,8 +102,11 @@ pub struct SyncSupervisor {
     running: AtomicBool,
     low_balance_failures: Mutex<u32>,
     sync_failures: Mutex<HashMap<String, u32>>,
+    next_attempt_at: Mutex<HashMap<String, std::time::Instant>>,
+    force_roots: Mutex<HashMap<String, bool>>,
     roots: Mutex<HashMap<String, RootGuard>>,
     hold: AtomicBool,
+    restart: AtomicBool,
 }
 
 impl SyncSupervisor {
@@ -120,8 +123,11 @@ impl SyncSupervisor {
             running: AtomicBool::new(false),
             low_balance_failures: Mutex::new(0),
             sync_failures: Mutex::new(HashMap::new()),
+            next_attempt_at: Mutex::new(HashMap::new()),
+            force_roots: Mutex::new(HashMap::new()),
             roots: Mutex::new(HashMap::new()),
             hold: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
         })
     }
 
@@ -130,14 +136,21 @@ impl SyncSupervisor {
         self.wake.notify_one();
     }
 
+    fn clear_wake(&self) {
+        self.wake_pending.store(false, Ordering::SeqCst);
+    }
+
     pub fn set_hold(&self, hold: bool) {
-        self.hold.store(hold, Ordering::SeqCst);
-        self.request_wake();
+        let previous = self.hold.swap(hold, Ordering::SeqCst);
+        if previous != hold {
+            self.request_wake();
+        }
     }
 
     pub fn attach_store(&self, store: Arc<dyn ObjectStore>) {
-        *self.store.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(LiveSyncStore::new(store, self.machine.clone())));
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
+            LiveSyncStore::with_catalog(store, self.machine.clone(), Arc::clone(&self.db)),
+        ));
     }
 
     pub fn attach_sync_store(&self, store: Arc<dyn SyncStore>) {
@@ -156,25 +169,43 @@ impl SyncSupervisor {
     }
 
     pub fn set_gate(&self, gate: TransferGate) {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+        let mut current = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == gate {
+            return;
+        }
+        *current = gate;
+        drop(current);
         self.request_wake();
     }
 
     pub fn start(self: &Arc<Self>) {
+        self.stop.store(false, Ordering::SeqCst);
+        self.reset_cancelled_roots();
         if self.running.swap(true, Ordering::SeqCst) {
+            self.restart.store(true, Ordering::SeqCst);
+            self.request_wake();
             return;
         }
-        self.stop.store(false, Ordering::SeqCst);
         let this = Arc::clone(self);
         tokio::spawn(async move { this.run_loop().await });
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.restart.store(false, Ordering::SeqCst);
         self.request_wake();
         let guards = self.roots.lock().unwrap_or_else(|e| e.into_inner());
         for guard in guards.values() {
             guard.cancel.cancel();
+        }
+    }
+
+    fn reset_cancelled_roots(&self) {
+        let mut roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        for guard in roots.values_mut() {
+            if guard.cancel.is_cancelled() {
+                guard.cancel = CancellationToken::new();
+            }
         }
     }
 
@@ -184,9 +215,45 @@ impl SyncSupervisor {
             lock: Arc::new(AsyncMutex::new(())),
             cancel: CancellationToken::new(),
         });
+        if entry.cancel.is_cancelled() {
+            entry.cancel = CancellationToken::new();
+        }
         RootGuard {
             lock: Arc::clone(&entry.lock),
             cancel: entry.cancel.clone(),
+        }
+    }
+
+    fn mark_force(&self, id: &str) {
+        self.force_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), true);
+        self.next_attempt_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    fn due(&self, id: &str) -> bool {
+        if self
+            .force_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        match self
+            .next_attempt_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            Some(at) => std::time::Instant::now() >= *at,
+            None => true,
         }
     }
 
@@ -312,6 +379,7 @@ impl SyncSupervisor {
             .map_err(|_| SAVED_LIST_ERROR.to_string())?;
         let _ = self.root_guard(&id);
         log_line("A folder was added to sync.");
+        self.mark_force(&id);
         self.request_wake();
         Ok(SyncRoot {
             id,
@@ -353,7 +421,15 @@ impl SyncSupervisor {
                 if paused {
                     self.set_status(&root, "Paused", "Sync is paused for this folder.", 0, 0, &[]);
                 } else {
-                    self.set_status(&root, "Up to date", "Up to date", 0, 0, &[]);
+                    self.set_status(
+                        &root,
+                        "Syncing",
+                        "Waiting for the first sync.",
+                        0,
+                        0,
+                        &[],
+                    );
+                    self.mark_force(id);
                 }
             }
         }
@@ -388,6 +464,10 @@ impl SyncSupervisor {
     }
 
     pub async fn sync_now(&self, id: Option<&str>) -> Result<(), String> {
+        self.sync_due(id, false).await
+    }
+
+    async fn sync_due(&self, id: Option<&str>, force_all: bool) -> Result<(), String> {
         let roots = self
             .db
             .list_sync_roots()
@@ -401,14 +481,37 @@ impl SyncSupervisor {
             if !root.enabled {
                 continue;
             }
+            if !force_all && id.is_none() && !self.due(&root.id) {
+                continue;
+            }
             self.sync_root(&root).await;
+            self.force_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&root.id);
         }
         Ok(())
     }
 
     pub async fn sync_now_from_user(&self, id: Option<&str>) -> Result<(), String> {
+        if let Some(id) = id {
+            if let Ok(roots) = self.db.list_sync_roots() {
+                if let Some(root) = roots.into_iter().find(|root| root.id == id) {
+                    if root.paused {
+                        return Err("Resume this folder before syncing.".into());
+                    }
+                }
+            }
+            self.mark_force(id);
+        } else if let Ok(roots) = self.db.list_sync_roots() {
+            for root in roots {
+                if !root.paused {
+                    self.mark_force(&root.id);
+                }
+            }
+        }
         self.reset_retry_wait(id);
-        self.sync_now(id).await
+        self.sync_due(id, true).await
     }
 
     async fn run_loop(self: Arc<Self>) {
@@ -426,6 +529,7 @@ impl SyncSupervisor {
                 watched = paths;
             }
             let wait = self.retry_wait();
+            let mut changed: Option<std::path::PathBuf> = None;
             if self.wake_pending.swap(false, Ordering::SeqCst) {
                 // A wake arrived while the last pass was running.
             } else if let Some(current) = watch.take() {
@@ -433,9 +537,11 @@ impl SyncSupervisor {
                 let waiter_for_wait = std::sync::Arc::clone(&waiter);
                 tokio::select! {
                     _ = self.wake.notified() => {}
-                    _ = tokio::task::spawn_blocking(move || {
-                        waiter_for_wait.wait_for_change(wait);
-                    }) => {}
+                    path = tokio::task::spawn_blocking(move || {
+                        waiter_for_wait.wait_for_change(wait)
+                    }) => {
+                        changed = path.ok().flatten();
+                    }
                 }
                 watch = std::sync::Arc::try_unwrap(waiter).ok();
             } else {
@@ -444,13 +550,25 @@ impl SyncSupervisor {
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
-            self.wake_pending.store(false, Ordering::SeqCst);
+            self.clear_wake();
             if self.stop.load(Ordering::SeqCst) {
                 break;
+            }
+            if let Some(path) = changed {
+                if let Ok(roots) = self.db.list_sync_roots() {
+                    for root in roots {
+                        if path.starts_with(&root.local_path) {
+                            self.mark_force(&root.id);
+                        }
+                    }
+                }
             }
             let _ = self.sync_now(None).await;
         }
         self.running.store(false, Ordering::SeqCst);
+        if self.restart.swap(false, Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst) {
+            self.start();
+        }
     }
 
     async fn sync_root(&self, root: &StoredRoot) {
@@ -487,19 +605,23 @@ impl SyncSupervisor {
                 return;
             }
         };
-        let previous_cursor = state.cursor.clone();
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut engine = SyncEngine::new(root.config(), state, store.as_ref(), self.machine.clone());
         engine.balance_blocked = !gate.can_upload;
         engine.progress = Some(self.progress_callback(root));
         engine.transfer = Some(self.transfer_callback(root));
+        engine.cancel = guard.cancel.clone();
+        let db = Arc::clone(&self.db);
+        engine.on_listed = Some(Arc::new(move |state| {
+            let _ = db.save_sync_state(state);
+        }));
+        let listed_at = std::time::Instant::now();
         match engine.sync_once().await {
             Ok(result) => {
                 if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
                     return;
                 }
                 if !result.errors.is_empty() {
-                    engine.state.cursor = previous_cursor;
                     for err in &result.errors {
                         log_line(&format!("Sync applying step: {err}"));
                     }
@@ -563,10 +685,11 @@ impl SyncSupervisor {
                 }
                 self.note_failure(&root.id);
                 let detail = plain_pass_error(&err);
+                let elapsed = listed_at.elapsed().as_secs();
                 log_line(&format!(
-                    "Sync {} step failed: {}",
+                    "Sync {} step failed after {elapsed}s: {}",
                     step_name(err.step),
-                    err.source
+                    err.source.raw()
                 ));
                 self.set_status(root, "Needs attention", &detail, 0, 0, &[]);
             }
@@ -631,10 +754,20 @@ impl SyncSupervisor {
             .unwrap_or_else(|e| e.into_inner());
         let count = failures.entry(id.to_string()).or_insert(0);
         *count = count.saturating_add(1);
+        let wait = failure_backoff(*count, POLL_INTERVAL);
+        drop(failures);
+        self.next_attempt_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), std::time::Instant::now() + wait);
     }
 
     fn clear_failures(&self, id: &str) {
         self.sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.next_attempt_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
@@ -657,15 +790,38 @@ impl SyncSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut wait: Option<Duration> = None;
+        let attempts = self
+            .next_attempt_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let forced = self
+            .force_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let now = std::time::Instant::now();
         for root in roots.iter().filter(|root| root.enabled && !root.paused) {
-            let count = failures.get(&root.id).copied().unwrap_or(0);
-            if count == 0 {
-                return self.low_balance_wait();
+            if forced.get(&root.id).copied().unwrap_or(false) {
+                return POLL_INTERVAL.min(self.low_balance_wait());
             }
-            let folder_wait = failure_backoff(count, POLL_INTERVAL);
-            wait = Some(wait.map(|current| current.min(folder_wait)).unwrap_or(folder_wait));
+            if let Some(at) = attempts.get(&root.id) {
+                if now >= *at {
+                    return POLL_INTERVAL.min(self.low_balance_wait());
+                }
+                let left = at.saturating_duration_since(now);
+                wait = Some(wait.map(|current| current.min(left)).unwrap_or(left));
+            } else {
+                let count = failures.get(&root.id).copied().unwrap_or(0);
+                if count == 0 {
+                    return self.low_balance_wait();
+                }
+                let folder_wait = failure_backoff(count, POLL_INTERVAL);
+                wait = Some(wait.map(|current| current.min(folder_wait)).unwrap_or(folder_wait));
+            }
         }
         wait.unwrap_or_else(|| self.low_balance_wait())
+            .max(Duration::from_millis(200))
     }
 
     fn low_balance_wait(&self) -> Duration {
@@ -766,7 +922,7 @@ fn default_status(root: &StoredRoot, gate: &TransferGate) -> SyncRootStatus {
             "Uploads paused until you top up. Downloads still work.",
         )
     } else {
-        ("Up to date", "Up to date")
+        ("Waiting", "Waiting for the first sync.")
     };
     SyncRootStatus {
         id: root.id.clone(),
@@ -820,7 +976,7 @@ fn plain_pass_error(err: &SyncPassError) -> String {
             }
         }
         SyncStep::Listing | SyncStep::Applying => {
-            if is_auth_error(&err.source) {
+            if err.source.is_auth() || is_auth_error(&err.source) {
                 SIGN_IN_ERROR.into()
             } else {
                 REACH_ERROR.into()
@@ -954,6 +1110,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_sign_in_asks_to_sign_in() {
+        let (dir, _db, supervisor, store) = setup();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        store.set_fail_list_auth(true);
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(status.detail, SIGN_IN_ERROR);
+    }
+
+    #[tokio::test]
     async fn listing_failure_does_not_show_raw_errors() {
         let (dir, db, supervisor, store) = setup();
         let local = dir.path().join("Docs");
@@ -986,7 +1156,11 @@ mod tests {
         assert_eq!(status.status, "Needs attention");
         assert_eq!(status.detail, PARTIAL_ERROR);
         assert!(!status.failures.is_empty());
-        assert!(after.cursor.is_zero());
+        assert!(!after.cursor.is_zero() || after.remote.is_empty());
+        store.set_fail_download(false);
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let retried = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(retried.status, "Up to date");
     }
 
     #[tokio::test]

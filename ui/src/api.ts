@@ -24,6 +24,7 @@ let driveScene: DriveScene = "off";
 type OptimizeScene = "ready" | "already" | "low" | "done";
 let optimizeScene: OptimizeScene = "ready";
 let storedAfterOptimize = false;
+let accountFails = false;
 
 function optimizePreview() {
   if (optimizeScene === "already" || optimizeScene === "done") {
@@ -272,6 +273,7 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       return name as T;
     }
     case "account":
+      if (accountFails) throw new Error("Couldn't reach Tessera. Check your internet connection and try again.");
       if (funded) {
         return {
           billing_id: "acct_e2e",
@@ -598,7 +600,13 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       );
       return undefined as T;
     }
-    case "sync_now":
+    case "sync_now": {
+      const id = String(args?.id ?? "");
+      const row = syncFolders.find((item) => item.id === id);
+      const paused = Boolean(row?.paused) || (syncScene === "paused" && syncFolders[0]?.id === id);
+      if (paused) throw new Error("Resume this folder before syncing.");
+      return undefined as T;
+    }
     case "sync_dismiss_conflict":
     case "sync_open_folder":
       return undefined as T;
@@ -729,6 +737,7 @@ if (e2e && typeof window !== "undefined") {
     __tesseraShowDownload?: () => void;
     __tesseraSyncScene?: (scene: SyncScene) => void;
     __tesseraDriveScene?: (scene: DriveScene) => void;
+    __tesseraAccountFails?: (on: boolean) => void;
   };
   hook.__tesseraSyncScene = (scene: SyncScene) => {
     syncScene = scene;
@@ -803,6 +812,9 @@ if (e2e && typeof window !== "undefined") {
   };
   hook.__tesseraFunded = (on?: boolean) => {
     funded = on !== false;
+  };
+  hook.__tesseraAccountFails = (on: boolean) => {
+    accountFails = on;
   };
   hook.__tesseraOptimizeScene = (scene: OptimizeScene) => {
     optimizeScene = scene;

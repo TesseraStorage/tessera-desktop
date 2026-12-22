@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderSync, Pause, Play, RefreshCw } from "lucide-react";
 import { invoke } from "../api";
 import { Choice } from "../components/Choice";
@@ -52,6 +52,8 @@ export function SyncScreen({
   const [ready, setReady] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [addError, setAddError] = useState("");
+  const [addingBusy, setAddingBusy] = useState(false);
+  const lastPollError = useRef("");
   const lowBalance = Boolean(account && !account.gate.can_upload);
   const syncing = rows.some((row) => row.status === "Syncing");
 
@@ -63,8 +65,13 @@ export function SyncScreen({
       ]);
       setRows(nextRows ?? []);
       setConflicts(nextConflicts ?? []);
+      lastPollError.current = "";
     } catch (err) {
-      onNotice(shown(err));
+      const text = shown(err);
+      if (lastPollError.current !== text) {
+        lastPollError.current = text;
+        onNotice(text);
+      }
     } finally {
       setReady(true);
     }
@@ -92,6 +99,8 @@ export function SyncScreen({
   }
 
   async function addFolder() {
+    if (addingBusy) return;
+    setAddingBusy(true);
     try {
       await invoke("sync_add", { localPath, remotePrefix: remoteName, mode });
       setAdding(false);
@@ -102,6 +111,8 @@ export function SyncScreen({
       await refresh();
     } catch (err) {
       setAddError(shown(err));
+    } finally {
+      setAddingBusy(false);
     }
   }
 
@@ -302,7 +313,7 @@ export function SyncScreen({
             </p>
             {addError && <p className="sync-add-error" role="alert">{addError}</p>}
             <div className="actions">
-              <button className="btn primary" type="submit" disabled={!localPath || !remoteName.trim()}>
+              <button className="btn primary" type="submit" disabled={!localPath || !remoteName.trim() || addingBusy}>
                 Start syncing
               </button>
               <button className="btn" type="button" onClick={() => setAdding(false)}>

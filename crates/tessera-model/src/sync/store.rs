@@ -45,13 +45,61 @@ pub enum SyncStoreError {
     Message(String),
     #[error("payment required")]
     PaymentRequired,
+    #[error("{ui}")]
+    Remote {
+        ui: String,
+        raw: String,
+        status: Option<u16>,
+    },
 }
 
 impl SyncStoreError {
+    pub fn from_store(err: crate::store::StoreError) -> Self {
+        if err.is_payment_required() {
+            return Self::PaymentRequired;
+        }
+        Self::Remote {
+            ui: err.to_string(),
+            raw: err.raw(),
+            status: err.http_status(),
+        }
+    }
+
+    pub fn raw(&self) -> String {
+        match self {
+            Self::Message(text) => text.clone(),
+            Self::PaymentRequired => "payment required".into(),
+            Self::Remote { raw, .. } => raw.clone(),
+        }
+    }
+
+    pub fn is_auth(&self) -> bool {
+        match self {
+            Self::Remote { status, raw, .. } => {
+                *status == Some(401)
+                    || crate::store::http_status_from_text(raw) == Some(401)
+                    || {
+                        let lower = raw.to_lowercase();
+                        lower.contains("unauthorized")
+                            || lower.contains("http 401")
+                            || lower.contains("not signed")
+                    }
+            }
+            Self::Message(text) => {
+                let lower = text.to_lowercase();
+                lower.contains("sign in")
+                    || lower.contains("unauthorized")
+                    || lower.contains("401")
+                    || lower.contains("not signed")
+            }
+            Self::PaymentRequired => false,
+        }
+    }
+
     pub fn is_payment_required(&self) -> bool {
         match self {
             Self::PaymentRequired => true,
-            Self::Message(text) => {
+            Self::Message(text) | Self::Remote { raw: text, .. } => {
                 let lower = text.to_lowercase();
                 lower.contains("402")
                     || lower.contains("insufficient balance")
@@ -83,6 +131,23 @@ pub trait SyncStore: Send + Sync {
         key: &str,
         limit: usize,
     ) -> Result<Vec<SyncEvent>, SyncStoreError>;
+    /// Saved catalog plus its cursor, when the file list has already loaded.
+    async fn catalog_snapshot(
+        &self,
+    ) -> Result<Option<(HashMap<String, PathInfo>, String)>, SyncStoreError> {
+        Ok(None)
+    }
+    async fn download_cancellable(
+        &self,
+        info: &PathInfo,
+        dest: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<i64, SyncStoreError> {
+        if cancel.is_cancelled() {
+            return Err(SyncStoreError::Message("cancelled".into()));
+        }
+        self.download(info, dest).await
+    }
 }
 
 #[cfg(test)]
@@ -113,8 +178,11 @@ struct MemInner {
     seq: u64,
     events: Vec<SyncEvent>,
     fail_list: bool,
+    fail_list_auth: bool,
     fail_download: bool,
     short_batch: bool,
+    catalog_cursor: Option<String>,
+    list_calls: u32,
 }
 
 #[cfg(test)]
@@ -135,8 +203,11 @@ impl MemSyncStore {
                 seq: 0,
                 events: Vec::new(),
                 fail_list: false,
+                fail_list_auth: false,
                 fail_download: false,
                 short_batch: false,
+                catalog_cursor: None,
+                list_calls: 0,
             }),
         }
     }
@@ -147,6 +218,18 @@ impl MemSyncStore {
 
     pub fn set_fail_list(&self, fail: bool) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).fail_list = fail;
+    }
+
+    pub fn set_fail_list_auth(&self, fail: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).fail_list_auth = fail;
+    }
+
+    pub fn set_catalog_cursor(&self, cursor: Option<String>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).catalog_cursor = cursor;
+    }
+
+    pub fn list_calls(&self) -> u32 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).list_calls
     }
 
     pub fn set_fail_download(&self, fail: bool) {
@@ -317,7 +400,15 @@ impl SyncStore for MemSyncStore {
     }
 
     async fn live_paths(&self) -> Result<HashMap<String, PathInfo>, SyncStoreError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.list_calls = inner.list_calls.saturating_add(1);
+        if inner.fail_list_auth {
+            return Err(SyncStoreError::Remote {
+                ui: "Couldn't load your files. Try again.".into(),
+                raw: "HTTP 401 unauthorized".into(),
+                status: Some(401),
+            });
+        }
         if inner.fail_list {
             return Err(SyncStoreError::Message(
                 "connection refused while listing files".into(),
@@ -332,6 +423,24 @@ impl SyncStore for MemSyncStore {
             }
         }
         Ok(out)
+    }
+
+    async fn catalog_snapshot(
+        &self,
+    ) -> Result<Option<(HashMap<String, PathInfo>, String)>, SyncStoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cursor) = inner.catalog_cursor.clone() else {
+            return Ok(None);
+        };
+        let mut out = HashMap::new();
+        for (path, id) in &inner.by_path {
+            if let Some(obj) = inner.objects.get(id) {
+                if !obj.deleted {
+                    out.insert(path.clone(), obj.info.clone());
+                }
+            }
+        }
+        Ok(Some((out, cursor)))
     }
 
     async fn object_events(
@@ -360,13 +469,28 @@ impl Clone for MemObject {
 pub struct LiveSyncStore {
     store: std::sync::Arc<dyn ObjectStore>,
     machine: String,
+    db: Option<std::sync::Arc<crate::db::Database>>,
 }
 
 impl LiveSyncStore {
+    #[allow(dead_code)]
     pub fn new(store: std::sync::Arc<dyn ObjectStore>, machine: impl Into<String>) -> Self {
         Self {
             store,
             machine: machine.into(),
+            db: None,
+        }
+    }
+
+    pub fn with_catalog(
+        store: std::sync::Arc<dyn ObjectStore>,
+        machine: impl Into<String>,
+        db: std::sync::Arc<crate::db::Database>,
+    ) -> Self {
+        Self {
+            store,
+            machine: machine.into(),
+            db: Some(db),
         }
     }
 
@@ -409,13 +533,7 @@ impl SyncStore for LiveSyncStore {
                 &cancel,
             )
             .await
-            .map_err(|err| {
-                if err.is_payment_required() {
-                    SyncStoreError::PaymentRequired
-                } else {
-                    SyncStoreError::Message(err.to_string())
-                }
-            })?;
+            .map_err(SyncStoreError::from_store)?;
         Ok(self.path_info(record))
     }
 
@@ -516,7 +634,50 @@ impl SyncStore for LiveSyncStore {
         self.store
             .download(&record, dest, std::sync::Arc::new(|_, _| {}), pause, &cancel)
             .await
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+            .map_err(SyncStoreError::from_store)?;
+        if let Some(mtime) = info.mtime {
+            let sys = std::time::SystemTime::from(mtime);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dest)
+                .and_then(|f| f.set_modified(sys));
+        }
+        Ok(info.size)
+    }
+
+    async fn download_cancellable(
+        &self,
+        info: &PathInfo,
+        dest: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<i64, SyncStoreError> {
+        let record = crate::catalog::ObjectRecord {
+            object_id: info.object_id.clone(),
+            remote_path: info.path.clone(),
+            logical_path: info.path.clone(),
+            sha256: info.sha256.clone(),
+            size: info.size,
+            mtime: info.mtime.map(|t| t.to_rfc3339()),
+            remote_updated: info
+                .updated
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            kind: crate::catalog::ObjectKind::File,
+            version: 1,
+            local_path: None,
+            local_sha256: None,
+            local_size: None,
+            local_mtime: None,
+        };
+        let pause = std::sync::Arc::new(PauseGate::new());
+        self.store
+            .download(&record, dest, std::sync::Arc::new(|_, _| {}), pause, cancel)
+            .await
+            .map_err(SyncStoreError::from_store)?;
+        if cancel.is_cancelled() {
+            let _ = std::fs::remove_file(dest);
+            return Err(SyncStoreError::Message("cancelled".into()));
+        }
         if let Some(mtime) = info.mtime {
             let sys = std::time::SystemTime::from(mtime);
             let _ = std::fs::OpenOptions::new()
@@ -550,7 +711,7 @@ impl SyncStore for LiveSyncStore {
             .store
             .rewrite(&record, new_path)
             .await
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+            .map_err(SyncStoreError::from_store)?;
         Ok(PathInfo {
             object_id: updated.object_id,
             path: updated.remote_path,
@@ -567,27 +728,29 @@ impl SyncStore for LiveSyncStore {
             .store
             .list_objects()
             .await
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
-        let mut out = HashMap::new();
-        for row in rows {
-            if row.kind != crate::catalog::ObjectKind::File {
-                continue;
-            }
-            let path = super::paths::remote_slash(&row.remote_path);
-            out.insert(
-                path.clone(),
-                PathInfo {
-                    object_id: row.object_id,
-                    path,
-                    sha256: row.sha256,
-                    size: row.size,
-                    mtime: row.mtime.as_deref().and_then(parse_time),
-                    machine: String::new(),
-                    updated: parse_time(&row.remote_updated),
-                },
-            );
+            .map_err(SyncStoreError::from_store)?;
+        Ok(newest_files(rows, &self.machine))
+    }
+
+    async fn catalog_snapshot(
+        &self,
+    ) -> Result<Option<(HashMap<String, PathInfo>, String)>, SyncStoreError> {
+        let Some(db) = &self.db else {
+            return Ok(None);
+        };
+        let Some(cursor) = db
+            .meta("objects_cursor")
+            .map_err(|err| SyncStoreError::Message(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if cursor.trim().is_empty() {
+            return Ok(None);
         }
-        Ok(out)
+        let rows = db
+            .objects()
+            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+        Ok(Some((newest_files(rows, &self.machine), cursor)))
     }
 
     async fn object_events(
@@ -601,7 +764,7 @@ impl SyncStore for LiveSyncStore {
             .store
             .sync_catalog(cursor)
             .await
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+            .map_err(SyncStoreError::from_store)?;
         let mut events = Vec::new();
         if let Some(rows) = batch.replace {
             events.push(SyncEvent {
@@ -614,9 +777,12 @@ impl SyncStore for LiveSyncStore {
                 events.push(event_from_record(row, false));
             }
             if let Some(token) = batch.cursor {
-                if let Some(last) = events.last_mut() {
-                    last.key = token;
-                }
+                events.push(SyncEvent {
+                    key: token,
+                    deleted: false,
+                    updated_at: None,
+                    info: None,
+                });
             }
         } else {
             for row in batch.upserts {
@@ -641,6 +807,37 @@ impl SyncStore for LiveSyncStore {
         }
         Ok(events)
     }
+}
+
+fn newest_files(
+    rows: Vec<crate::catalog::ObjectRecord>,
+    machine: &str,
+) -> HashMap<String, PathInfo> {
+    let mut out: HashMap<String, PathInfo> = HashMap::new();
+    for row in rows {
+        if row.kind != crate::catalog::ObjectKind::File {
+            continue;
+        }
+        let path = super::paths::remote_slash(&row.remote_path);
+        let info = PathInfo {
+            object_id: row.object_id,
+            path: path.clone(),
+            sha256: row.sha256,
+            size: row.size,
+            mtime: row.mtime.as_deref().and_then(parse_time),
+            machine: machine.to_string(),
+            updated: parse_time(&row.remote_updated),
+        };
+        match out.get(&path) {
+            Some(prev)
+                if prev.updated > info.updated
+                    || (prev.updated == info.updated && prev.object_id >= info.object_id) => {}
+            _ => {
+                out.insert(path, info);
+            }
+        }
+    }
+    out
 }
 
 fn catalog_cursor(after: Option<DateTime<Utc>>, key: &str) -> Option<String> {

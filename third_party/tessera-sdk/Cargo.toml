@@ -59,7 +59,7 @@ sia_reed_solomon = "0.3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # do not update to reqwest v0.13 until https://github.com/seanmonstar/reqwest/issues/2968 is resolved
-reqwest = { version = "0.12.28", default-features = false, features = ["charset", "http2", "json", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["charset", "http2", "json", "rustls-tls", "rustls-tls-native-roots", "system-proxy"] }
 tokio = { version = "1.53.1", features = ["sync", "io-util", "macros", "rt", "time"] }
 sia_mux = "=0.1.2"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }

@@ -653,9 +653,14 @@ impl Engine {
             deleted,
             cursor: next,
         } = self.store.sync_catalog(cursor).await.map_err(|err| {
-            EngineError::Store(StoreError::Message(crate::store::plain_list_error(
-                &err.to_string(),
-            )))
+            crate::log::log_line(&format!(
+                "File list refresh failed: {}",
+                err.raw()
+            ));
+            EngineError::Store(StoreError::remote(
+                crate::store::plain_list_error(&err.raw()),
+                err.raw(),
+            ))
         })?;
         let changed_while_listing = self.db.catalog_stamp()? != before;
         if let Some(rows) = replace {

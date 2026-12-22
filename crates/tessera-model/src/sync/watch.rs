@@ -8,15 +8,28 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 pub struct FolderWatch {
     _watcher: RecommendedWatcher,
-    rx: Mutex<mpsc::Receiver<()>>,
+    rx: Mutex<mpsc::Receiver<PathBuf>>,
+}
+
+fn ignored_watch_path(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with(".tessera-download-"))
+        .unwrap_or(false)
 }
 
 impl FolderWatch {
     pub fn start(paths: &[PathBuf]) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-            if res.is_ok() {
-                let _ = tx.send(());
+            let Ok(event) = res else {
+                return;
+            };
+            for path in event.paths {
+                if ignored_watch_path(&path) {
+                    continue;
+                }
+                let _ = tx.send(path);
             }
         })
         .ok()?;
@@ -29,9 +42,9 @@ impl FolderWatch {
         })
     }
 
-    pub fn wait_for_change(&self, timeout: Duration) -> bool {
+    pub fn wait_for_change(&self, timeout: Duration) -> Option<PathBuf> {
         let deadline = Instant::now() + timeout;
-        let mut saw = false;
+        let mut saw = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -39,8 +52,8 @@ impl FolderWatch {
             }
             let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             match rx.recv_timeout(left.min(Duration::from_millis(400))) {
-                Ok(()) => {
-                    saw = true;
+                Ok(path) => {
+                    saw = Some(path);
                     // Debounce a burst of writes, but never wait forever.
                     let debounce_until = Instant::now() + Duration::from_millis(400);
                     while Instant::now() < debounce_until {
@@ -100,5 +113,11 @@ mod tests {
         assert_eq!(failure_backoff(3, POLL_INTERVAL), Duration::from_secs(120));
         assert_eq!(failure_backoff(4, POLL_INTERVAL), Duration::from_secs(300));
         assert_eq!(failure_backoff(8, POLL_INTERVAL), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn download_temp_files_are_ignored() {
+        assert!(ignored_watch_path(std::path::Path::new("/tmp/.tessera-download-1-notes.txt")));
+        assert!(!ignored_watch_path(std::path::Path::new("/tmp/notes.txt")));
     }
 }

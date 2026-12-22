@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { balanceAboveZero, mergeAccount, showGoodStandingNote, timeLeftValue, uploadStatus } from "./Account";
-import { plainGateBanner } from "../words";
+import { accountStatus, plainGateBanner } from "../words";
 import type { Account, Gate } from "../types";
 
 const standing =
@@ -42,6 +42,8 @@ describe("showGoodStandingNote", () => {
     expect(plainGateBanner("Technical validation: upload used; your one download is still available.", false, true)).toBe(
       "Your technical validation upload is used. You can still download once. Top up to upload more.",
     );
+    expect(accountStatus("active", true)).toBe("Active");
+    expect(accountStatus("SUSPENDED", true)).toBe("Paused");
   });
 });
 

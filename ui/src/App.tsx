@@ -78,12 +78,14 @@ export function App() {
     error: null,
     doneMessage: null,
   });
+  const [accountError, setAccountError] = useState<string | null>(null);
   const onOptimize = useCallback((next: OptimizeUi) => setOptimize(next), []);
 
   const refreshAccount = useCallback(async () => {
     const started = nameSave.current;
     try {
       const next = await account();
+      setAccountError(null);
       let shownAccount = next;
       setAcct((current) => {
         const signedIn = signedInNow.current;
@@ -94,7 +96,9 @@ export function App() {
       });
       return shownAccount;
     } catch (err) {
-      setNotice(shown(err));
+      const text = shown(err);
+      setAccountError(text);
+      setNotice(text);
       return null;
     }
   }, []);
@@ -153,6 +157,14 @@ export function App() {
       if (current?.billing_id && current.billing_id !== signedInId) return null;
       return current;
     });
+    setOptimize({
+      preview: null,
+      checking: false,
+      running: false,
+      error: null,
+      doneMessage: null,
+    });
+    setAccountError(null);
   }, [signedInId]);
 
   useEffect(() => {
@@ -241,7 +253,16 @@ export function App() {
         {view === "drive" && <DriveScreen account={acct} onNotice={setNotice} />}
         {view === "sync" && <SyncScreen account={acct} onNotice={setNotice} />}
         {view === "trash" && <TrashScreen onNotice={setNotice} />}
-        {view === "account" && !acct && <p className="lede" role="status">Loading your account…</p>}
+        {view === "account" && !acct && !accountError && <p className="lede" role="status">Loading your account…</p>}
+        {view === "account" && !acct && accountError && (
+          <div className="content">
+            <h1>Account</h1>
+            <p className="error" role="alert">{accountError}</p>
+            <button className="btn primary" type="button" onClick={() => { setAccountError(null); void refreshAccount(); }}>
+              Retry
+            </button>
+          </div>
+        )}
         {view === "account" && acct && (
           <AccountScreen
             account={acct}
