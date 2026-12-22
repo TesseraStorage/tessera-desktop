@@ -738,19 +738,29 @@ impl SyncStore for LiveSyncStore {
         let Some(db) = &self.db else {
             return Ok(None);
         };
-        let Some(cursor) = db
-            .meta("objects_cursor")
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?
-        else {
-            return Ok(None);
+        let snapshot = |db: &crate::db::Database| -> Result<Option<(HashMap<String, PathInfo>, String)>, SyncStoreError> {
+            let Some(cursor) = db
+                .meta("objects_cursor")
+                .map_err(|err| SyncStoreError::Message(err.to_string()))?
+            else {
+                return Ok(None);
+            };
+            if cursor.trim().is_empty() {
+                return Ok(None);
+            }
+            let rows = db
+                .objects()
+                .map_err(|err| SyncStoreError::Message(err.to_string()))?;
+            Ok(Some((newest_files(rows, &self.machine), cursor)))
         };
-        if cursor.trim().is_empty() {
-            return Ok(None);
+        if let Some(found) = snapshot(db)? {
+            return Ok(Some(found));
         }
-        let rows = db
-            .objects()
-            .map_err(|err| SyncStoreError::Message(err.to_string()))?;
-        Ok(Some((newest_files(rows, &self.machine), cursor)))
+        if db.catalog_gate().is_active() {
+            db.catalog_gate().wait_until_idle().await;
+            return snapshot(db);
+        }
+        Ok(None)
     }
 
     async fn object_events(
@@ -877,4 +887,105 @@ fn parse_time(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|t| t.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod catalog_wait_tests {
+    use super::*;
+    use crate::catalog::{ObjectKind, ObjectRecord};
+    use crate::db::Database;
+    use crate::store::{ObjectStore, StoreError};
+    use crate::PauseGate;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct CountingStore {
+        lists: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn upload(
+            &self,
+            _job_id: &str,
+            _local: &Path,
+            _meta: &crate::metadata::FileMeta,
+            _progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+            _pause: Arc<PauseGate>,
+            _cancel: &CancellationToken,
+        ) -> Result<ObjectRecord, StoreError> {
+            Err(StoreError::Message("unused".into()))
+        }
+        async fn download(
+            &self,
+            _object: &ObjectRecord,
+            _dest: &Path,
+            _progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+            _pause: Arc<PauseGate>,
+            _cancel: &CancellationToken,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Message("unused".into()))
+        }
+        async fn list_objects(&self) -> Result<Vec<ObjectRecord>, StoreError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        async fn object_present(&self, _object_id: &str) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        async fn rewrite(
+            &self,
+            object: &ObjectRecord,
+            _new_remote_path: &str,
+        ) -> Result<ObjectRecord, StoreError> {
+            Ok(object.clone())
+        }
+        async fn delete(&self, _object_id: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn open_source(
+            &self,
+            _object: &ObjectRecord,
+        ) -> Result<Arc<dyn crate::source::RangeSource>, StoreError> {
+            Err(StoreError::Message("unused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_sync_waits_for_the_engine_catalog_instead_of_listing_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("library.db")).unwrap());
+        db.catalog_gate().begin();
+        let store = Arc::new(CountingStore {
+            lists: AtomicUsize::new(0),
+        });
+        let live = LiveSyncStore::with_catalog(store.clone(), "test", db.clone());
+        let waiter = tokio::spawn(async move { live.catalog_snapshot().await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(store.lists.load(Ordering::SeqCst), 0);
+        db.upsert_object(ObjectRecord {
+            object_id: "a".into(),
+            remote_path: "notes.txt".into(),
+            logical_path: "notes.txt".into(),
+            sha256: "ab".repeat(32),
+            size: 4,
+            mtime: None,
+            remote_updated: "2026-01-01T00:00:00Z".into(),
+            kind: ObjectKind::File,
+            version: 1,
+            local_path: None,
+            local_sha256: None,
+            local_size: None,
+            local_mtime: None,
+        })
+        .unwrap();
+        db.set_meta("objects_cursor", "done-token").unwrap();
+        db.catalog_gate().end();
+        let snapshot = waiter.await.unwrap().unwrap().expect("seeded catalog");
+        assert_eq!(snapshot.1, "done-token");
+        assert!(snapshot.0.contains_key("notes.txt"));
+        assert_eq!(store.lists.load(Ordering::SeqCst), 0);
+    }
 }

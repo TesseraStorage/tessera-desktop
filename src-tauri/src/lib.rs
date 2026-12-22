@@ -417,11 +417,21 @@ impl Desktop {
         }
         let _ = self.db.set_meta("account_id", &saved.account_id);
         engine.start();
+        if let Some(app) = APP.get() {
+            let app = app.clone();
+            engine.set_catalog_progress(Arc::new(move |tick| {
+                let _ = app.emit("catalog-progress", tick);
+            }));
+        }
         // The file list can be large. Show the window from the catalog already
-        // on disk, and catch up in the background.
+        // on disk, and catch up in the background. Folder sync waits for this
+        // listing instead of starting a second full read.
+        self.db.catalog_gate().begin();
         let refresher = Arc::clone(&engine);
+        let catalog_db = Arc::clone(&self.db);
         tokio::spawn(async move {
             let _ = refresher.refresh().await;
+            catalog_db.catalog_gate().end();
         });
         self.sync.attach_store(store.clone());
         self.sync.start();
@@ -485,6 +495,7 @@ impl Desktop {
         if let Some(engine) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             engine.stop();
         }
+        self.db.catalog_gate().reset();
         if let Some(stream) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take() {
             stream.stop();
         }

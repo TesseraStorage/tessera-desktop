@@ -39,7 +39,7 @@ test("account page shows the version, cost, and dashboard", async ({ page }) => 
   await expect(page.getByText("Username")).toBeVisible();
   await expect(page.getByText("Harbor")).toBeVisible();
   await expect(page.getByText("Daily storage cost")).toBeVisible();
-  await expect(page.getByText("Version 1.1.2")).toBeVisible();
+  await expect(page.getByText("Version 1.1.3")).toBeVisible();
   await expect(page.getByRole("button", { name: "Open account page" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Check for updates" })).toBeVisible();
   await expect(page.getByText("Stored is the size you are billed for. On the network")).toHaveCount(0);
@@ -107,7 +107,7 @@ test("a download shows in transfers and an update prompt opens", async ({ page }
   await page.getByRole("button", { name: "Check for updates" }).click();
   const prompt = page.getByRole("dialog", { name: "A newer version is available" });
   await expect(prompt).toBeVisible();
-  await expect(prompt).toContainText("You have 1.1.2. The latest is 9.0.0.");
+  await expect(prompt).toContainText("You have 1.1.3. The latest is 9.0.0.");
   await expect(prompt.getByRole("button", { name: "See what's new" })).toBeVisible();
   await blankPrivate(page);
   await page.screenshot({ path: `${shots}/update.png` });
@@ -129,6 +129,6 @@ test("an app store build has no update check", async ({ page }) => {
   await signIn(page);
   await expect(page.getByRole("dialog", { name: "A newer version is available" })).toHaveCount(0);
   await page.getByRole("button", { name: "Account" }).click();
-  await expect(page.getByText("Version 1.1.2")).toBeVisible();
+  await expect(page.getByText("Version 1.1.3")).toBeVisible();
   await expect(page.getByRole("button", { name: "Check for updates" })).toHaveCount(0);
 });
