@@ -41,7 +41,15 @@ jobs:
         run: cargo test --workspace --exclude tessera-desktop && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib
       - name: Desktop tests
         if: runner.os != 'Linux'
-        run: cargo test -p tessera-desktop --lib
+        shell: bash
+        run: |
+          set -euo pipefail
+          stub="src-tauri/binaries/tessera-ffmpeg-ci-stub"
+          cleanup() { rm -f "$stub"; }
+          trap cleanup EXIT
+          mkdir -p src-tauri/binaries
+          printf 'stub\n' > "$stub"
+          cargo test -p tessera-desktop --lib
       - name: Clippy
         run: cargo clippy -p tessera-model -p tessera-billing -p tessera-client -p tessera-vfs --all-targets
       - uses: actions/setup-node@v4
