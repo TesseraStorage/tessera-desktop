@@ -38,7 +38,7 @@ jobs:
         if: runner.os == 'macOS'
         run: bash scripts/check-macos-drive.sh target/fileprovider/TesseraFileProvider.appex
       - name: Rust tests
-        run: cargo test --workspace --exclude tessera-desktop         run: cargo test --workspace --exclude tessera-desktop && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib        run: cargo test --workspace --exclude tessera-desktop && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib -- --test-threads=1
+        run: cargo test --workspace --exclude tessera-desktop && cargo test --manifest-path third_party/tessera-sdk/Cargo.toml --lib -- --test-threads=1
       - name: Desktop tests
         if: runner.os != 'Linux'
         shell: bash
