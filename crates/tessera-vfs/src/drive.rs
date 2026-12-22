@@ -249,11 +249,7 @@ fn mount_native(
     {
         crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
             .map(Mounted::Fuse)
-            .map_err(|_| {
-                VfsError::Message(
-                    "Tessera Drive couldn't appear in your file manager. Try again.".into(),
-                )
-            })
+            .map_err(|err| VfsError::Message(crate::linux::fuse_mount_user_message(&err).into()))
     }
     #[cfg(windows)]
     {

@@ -43,13 +43,8 @@ fn fuse_flush_does_not_block_write_after_dup_close() {
     .unwrap();
     let mnt = dir.path().join("mnt");
     fs::create_dir_all(&mnt).unwrap();
-    let session = match linux_mount(Arc::clone(&vfs), &mnt) {
-        Ok(session) => session,
-        Err(err) => {
-            eprintln!("skip: FUSE mount not permitted: {err}");
-            return;
-        }
-    };
+    let session = linux_mount(Arc::clone(&vfs), &mnt)
+        .unwrap_or_else(|err| panic!("FUSE mount failed: {err}"));
 
     let path = mnt.join("redirect.txt");
     // Reproduce `echo hi > file`: open, dup, close the first fd (FUSE flush),
@@ -102,13 +97,8 @@ fn fuse_setattr_truncate_overwrite() {
     .unwrap();
     let mnt = dir.path().join("mnt");
     fs::create_dir_all(&mnt).unwrap();
-    let session = match linux_mount(Arc::clone(&vfs), &mnt) {
-        Ok(session) => session,
-        Err(err) => {
-            eprintln!("skip: FUSE mount not permitted: {err}");
-            return;
-        }
-    };
+    let session = linux_mount(Arc::clone(&vfs), &mnt)
+        .unwrap_or_else(|err| panic!("FUSE mount failed: {err}"));
     let path = mnt.join("exist.txt");
     fs::write(&path, b"short").unwrap();
     let mut file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
