@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use tessera_model::catalog::{classify, ObjectKind, ObjectRecord};
 use tessera_model::metadata::{self, FileMeta};
 use tessera_model::range_math::{self, ByteRange};
-use tessera_model::store::{ObjectLayout, PackedFile, SlabSlice, SyncBatch};
+use tessera_model::store::{
+    CatalogPage, CatalogPageFn, ObjectLayout, PackedFile, SlabSlice, SyncBatch,
+};
 use tessera_model::{ObjectStore, PauseGate, RangeSource, StoreError};
 use tessera_storage::{
     DownloadOptions, Object, ObjectsCursor, PackedUploadOptions, Sdk, UploadOptions, UploadPace,
@@ -131,59 +133,28 @@ impl SdkStore {
         let mut mark = start
             .as_ref()
             .map(|cursor| cursor_token(cursor.after, &cursor.id));
-        let events = collect_listing_pages(start, |cursor| {
-            let sdk = self.sdk.clone();
-            async move { sdk.object_events(cursor, Some(100)).await }
-        })
-        .await?;
-        if let Some(last) = events.last() {
-            mark = Some(cursor_token(last.updated_at, &last.id));
-        }
-        for event in &events {
-            let id = hash_hex(&event.id);
-            if event.deleted || event.object.is_none() {
-                deleted
-                    .entry(id)
-                    .and_modify(|t| {
-                        if event.updated_at > *t {
-                            *t = event.updated_at;
-                        }
-                    })
-                    .or_insert(event.updated_at);
-                continue;
-            }
-            let Some(object) = &event.object else {
-                continue;
-            };
-            let path = match metadata::decode_metadata(&object.metadata) {
-                Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
-                _ => continue,
-            };
-            let record = record_from_parts(id.clone(), &path, object, event.updated_at);
-            match live.get(&id) {
-                Some((_, prev)) if *prev > event.updated_at => {}
-                _ => {
-                    live.insert(id, (record, event.updated_at));
+        let last = for_each_listing_page(
+            start,
+            |cursor| {
+                let sdk = self.sdk.clone();
+                async move { sdk.object_events(cursor, Some(100)).await }
+            },
+            |_, events| {
+                if let Some(event) = events.last() {
+                    mark = Some(cursor_token(event.updated_at, &event.id));
                 }
-            }
+                fold_listing_events(events, &mut live, &mut deleted);
+                Ok(())
+            },
+        )
+        .await?;
+        if last.is_some() {
+            mark = last;
         }
-        let deleted_ids: Vec<String> = deleted
-            .iter()
-            .filter(|(id, at)| {
-                live.get(*id)
-                    .map(|(_, updated)| *at >= updated)
-                    .unwrap_or(true)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        let live = live
-            .into_iter()
-            .filter(|(id, (_, updated))| deleted.get(id).map(|t| *t < *updated).unwrap_or(true))
-            .map(|(_, (record, _))| record)
-            .collect();
+        let settled = settle_listing(live, deleted);
         Ok(EventPage {
-            live,
-            deleted: deleted_ids,
+            live: settled.live,
+            deleted: settled.deleted,
             cursor: mark,
         })
     }
@@ -322,6 +293,52 @@ impl ObjectStore for SdkStore {
                 cursor: page.cursor.or(cursor),
             })
         }
+    }
+
+    async fn stream_catalog(
+        &self,
+        cursor: Option<String>,
+        on_page: CatalogPageFn,
+    ) -> Result<Option<String>, StoreError> {
+        let start = match cursor.as_deref() {
+            Some(token) => parse_cursor(token),
+            None => None,
+        };
+        let full = cursor.as_deref().map(str::trim).unwrap_or("").is_empty()
+            || (cursor.is_some() && start.is_none());
+        let mut mark = start
+            .as_ref()
+            .map(|cursor| cursor_token(cursor.after, &cursor.id))
+            .or(cursor.clone());
+        let mut loaded = 0usize;
+        let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let finished = for_each_listing_page(
+            start,
+            |next| {
+                let sdk = self.sdk.clone();
+                async move { sdk.object_events(next, Some(100)).await }
+            },
+            |page, events| {
+                fold_listing_events(events, &mut live, &mut deleted);
+                let settled = settle_listing(live.clone(), deleted.clone());
+                if let Some(last) = events.last() {
+                    mark = Some(cursor_token(last.updated_at, &last.id));
+                }
+                loaded = settled.live.len();
+                on_page(CatalogPage {
+                    upserts: settled.live,
+                    deleted: settled.deleted,
+                    cursor: mark.clone(),
+                    page,
+                    loaded,
+                    done: false,
+                    full,
+                })
+            },
+        )
+        .await?;
+        Ok(finished.or(mark).or(cursor))
     }
 
     async fn rewrite(
@@ -870,16 +887,41 @@ fn list_err(err: impl ToString) -> StoreError {
 /// Collect listing pages. A failure on any page is an error, never a partial list.
 async fn collect_listing_pages<E, Fetch, Fut>(
     start: Option<ObjectsCursor>,
-    mut fetch: Fetch,
+    fetch: Fetch,
 ) -> Result<Vec<tessera_storage::ObjectEvent>, StoreError>
 where
     E: ToString,
     Fetch: FnMut(Option<ObjectsCursor>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<tessera_storage::ObjectEvent>, E>>,
 {
+    let mut all = Vec::new();
+    for_each_listing_page(start, fetch, |_, events| {
+        all.extend(events.iter().cloned());
+        Ok(())
+    })
+    .await?;
+    Ok(all)
+}
+
+/// Hand each listing page over as soon as it arrives. The saved cursor is
+/// the caller's job, and only after this returns on the final empty page.
+async fn for_each_listing_page<E, Fetch, Fut, OnPage>(
+    start: Option<ObjectsCursor>,
+    mut fetch: Fetch,
+    mut on_page: OnPage,
+) -> Result<Option<String>, StoreError>
+where
+    E: ToString,
+    Fetch: FnMut(Option<ObjectsCursor>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<tessera_storage::ObjectEvent>, E>>,
+    OnPage: FnMut(usize, &[tessera_storage::ObjectEvent]) -> Result<(), StoreError>,
+{
     let mut cursor_after = start.as_ref().map(|cursor| cursor.after);
     let mut cursor_id = start.as_ref().map(|cursor| cursor.id);
-    let mut all = Vec::new();
+    let mut mark = start
+        .as_ref()
+        .map(|cursor| cursor_token(cursor.after, &cursor.id));
+    let mut page = 0usize;
     loop {
         let cursor = match (cursor_after, cursor_id) {
             (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
@@ -895,9 +937,71 @@ where
         }
         cursor_after = Some(last.updated_at);
         cursor_id = Some(last.id);
-        all.extend(events);
+        mark = Some(cursor_token(last.updated_at, &last.id));
+        page += 1;
+        on_page(page, &events)?;
     }
-    Ok(all)
+    Ok(mark)
+}
+
+fn fold_listing_events(
+    events: &[tessera_storage::ObjectEvent],
+    live: &mut HashMap<String, (ObjectRecord, DateTime<Utc>)>,
+    deleted: &mut HashMap<String, DateTime<Utc>>,
+) {
+    for event in events {
+        let id = hash_hex(&event.id);
+        if event.deleted || event.object.is_none() {
+            deleted
+                .entry(id)
+                .and_modify(|t| {
+                    if event.updated_at > *t {
+                        *t = event.updated_at;
+                    }
+                })
+                .or_insert(event.updated_at);
+            continue;
+        }
+        let Some(object) = &event.object else {
+            continue;
+        };
+        let path = match metadata::decode_metadata(&object.metadata) {
+            Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
+            _ => continue,
+        };
+        let record = record_from_parts(id.clone(), &path, object, event.updated_at);
+        match live.get(&id) {
+            Some((_, prev)) if *prev > event.updated_at => {}
+            _ => {
+                live.insert(id, (record, event.updated_at));
+            }
+        }
+    }
+}
+
+fn settle_listing(
+    live: HashMap<String, (ObjectRecord, DateTime<Utc>)>,
+    deleted: HashMap<String, DateTime<Utc>>,
+) -> EventPage {
+    let deleted_ids: Vec<String> = deleted
+        .iter()
+        .filter(|(id, at)| {
+            live.get(*id)
+                .map(|(_, updated)| *at >= updated)
+                .unwrap_or(true)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let live = live
+        .into_iter()
+        .filter(|(id, (_, updated))| deleted.get(id).map(|t| *t < *updated).unwrap_or(true))
+        .map(|(_, (record, _))| record)
+        .collect();
+    EventPage {
+        live,
+        deleted: deleted_ids,
+        cursor: None,
+    }
 }
 
 fn store_err(err: impl ToString) -> StoreError {
@@ -1090,6 +1194,156 @@ mod tests {
         .expect_err("a later page failure must not look like a finished list");
         assert_eq!(err.to_string(), tessera_model::store::LIST_FAILED_MESSAGE);
         assert!(err.raw().contains("timed out"));
+    }
+
+    fn settle_stream_pages(
+        pages: Vec<Vec<tessera_storage::ObjectEvent>>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut last = EventPage {
+            live: Vec::new(),
+            deleted: Vec::new(),
+            cursor: None,
+        };
+        for page in pages {
+            fold_listing_events(&page, &mut live, &mut deleted);
+            last = settle_listing(live.clone(), deleted.clone());
+        }
+        let mut live_ids: Vec<String> = last.live.into_iter().map(|row| row.object_id).collect();
+        live_ids.sort();
+        let mut deleted_ids = last.deleted;
+        deleted_ids.sort();
+        (live_ids, deleted_ids)
+    }
+
+    fn fold_across_pages(
+        pages: Vec<Vec<tessera_storage::ObjectEvent>>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
+        let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
+        for page in pages {
+            fold_listing_events(&page, &mut live, &mut deleted);
+        }
+        let settled = settle_listing(live, deleted);
+        let mut live_ids: Vec<String> = settled.live.into_iter().map(|row| row.object_id).collect();
+        live_ids.sort();
+        let mut deleted_ids = settled.deleted;
+        deleted_ids.sort();
+        (live_ids, deleted_ids)
+    }
+
+    #[test]
+    fn later_page_delete_removes_an_earlier_object() {
+        let mut created = fake_event(1);
+        created.deleted = false;
+        created.updated_at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut gone = fake_event(1);
+        gone.deleted = true;
+        gone.updated_at = DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (live, deleted) = fold_across_pages(vec![vec![created], vec![gone]]);
+        assert!(live.is_empty());
+        assert_eq!(deleted.len(), 1);
+    }
+
+    fn live_event(n: u8, path: &str, stamp: &str) -> tessera_storage::ObjectEvent {
+        let meta = metadata::encode_metadata(&FileMeta {
+            name: path.into(),
+            path: path.into(),
+            sha256: "ab".repeat(32),
+            size: 4,
+            mode: "0644".into(),
+            mtime: Utc::now(),
+            machine: "test".into(),
+            root: String::new(),
+        })
+        .unwrap();
+        let mut event = fake_event(n);
+        event.deleted = false;
+        event.object = Some(tessera_storage::Object::new(Some(meta)));
+        event.updated_at = DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc);
+        event
+    }
+
+    #[test]
+    fn same_timestamp_delete_then_live_on_the_next_page_stays_deleted() {
+        let stamp = "2026-01-02T00:00:00Z";
+        let mut gone = fake_event(3);
+        gone.deleted = true;
+        gone.updated_at = DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = live_event(3, "notes.txt", stamp);
+        let (live, deleted) = fold_across_pages(vec![vec![gone.clone()], vec![created.clone()]]);
+        assert!(live.is_empty());
+        assert_eq!(deleted.len(), 1);
+        let (stream_live, stream_deleted) = settle_stream_pages(vec![vec![gone], vec![created]]);
+        assert!(stream_live.is_empty());
+        assert_eq!(stream_deleted.len(), 1);
+    }
+
+    #[test]
+    fn later_page_recreate_restores_a_deleted_object() {
+        let mut gone = fake_event(2);
+        gone.deleted = true;
+        gone.updated_at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = live_event(2, "notes.txt", "2026-01-02T00:00:00Z");
+        let (live, deleted) = fold_across_pages(vec![vec![gone], vec![created]]);
+        assert_eq!(live.len(), 1);
+        assert!(deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn listing_pages_are_handed_over_before_the_last_page() {
+        let mut seen = Vec::new();
+        let mut calls = 0u8;
+        for_each_listing_page(None, |_| {
+            calls += 1;
+            let page = calls;
+            async move {
+                if page == 1 {
+                    Ok::<_, &str>(vec![fake_event(1)])
+                } else if page == 2 {
+                    Ok(vec![fake_event(2)])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }, |page, events| {
+            seen.push((page, events.len()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, vec![(1, 1), (2, 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_later_page_keeps_the_earlier_page_callback() {
+        let mut seen = 0usize;
+        let err = for_each_listing_page(None, |_| {
+            seen += 1;
+            let page = seen;
+            async move {
+                if page == 1 {
+                    Ok(vec![fake_event(1)])
+                } else {
+                    Err("timed out")
+                }
+            }
+        }, |_, _| Ok(()))
+        .await
+        .expect_err("a later page failure must still surface");
+        assert_eq!(err.to_string(), tessera_model::store::LIST_FAILED_MESSAGE);
+        assert!(seen >= 2);
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ import { acceptFileDrop, dropClientPoint, dropPlatform, externalDropAllowed, rea
 import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
 import { plainTransferError, shown } from "../plain";
+import { browseResultIsCurrent, entriesAfterFailure, filesLoadError, filesLoadingCopy, filesSyncBanner, keepRefreshError } from "../filesLoad";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
 function detailsShown(settings: Settings): boolean {
@@ -62,7 +63,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   prefixRef.current = prefix;
   const uploadRef = useRef<(paths: string[], dest?: string) => void>(() => undefined);
   const internalDrag = useRef(false);
-  const [error, setError] = useState<string | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [naming, setNaming] = useState(false);
   const [folderName, setFolderName] = useState("");
@@ -73,18 +73,48 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches);
   const [activity, setActivity] = useState<{ label: string; done: number; total: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [catalogLoaded, setCatalogLoaded] = useState(0);
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [browseError, setBrowseError] = useState<string | null>(null);
   const pendingHide = useRef<Set<string>>(new Set());
   const busy = useRef(false);
+  const catchUpBusy = useRef(false);
+  const loadBusy = useRef(false);
+  const loadQueued = useRef(false);
+  const loadSeq = useRef(0);
+  const loadRef = useRef<() => Promise<void>>(async () => undefined);
+  const error = keepRefreshError(refreshError, browseError);
 
   const load = useCallback(async () => {
+    const requestId = ++loadSeq.current;
+    const requestPrefix = prefix;
+    if (loadBusy.current) {
+      loadQueued.current = true;
+      return;
+    }
+    loadBusy.current = true;
     try {
       const next = await browse(prefix, query, sort);
+      if (!browseResultIsCurrent(requestId, loadSeq.current, requestPrefix, prefixRef.current)) {
+        return;
+      }
       const hidden = pendingHide.current;
       const visible = hidden.size ? next.filter((entry) => !hidden.has(entry.path)) : next;
       setEntries(foldersAboveFiles(visible));
-      setError(null);
+      setBrowseError(null);
     } catch (err) {
-      setError(shown(err));
+      if (!browseResultIsCurrent(requestId, loadSeq.current, requestPrefix, prefixRef.current)) {
+        return;
+      }
+      setEntries((current) => entriesAfterFailure(current));
+      setBrowseError(filesLoadError(err));
+    } finally {
+      loadBusy.current = false;
+      if (loadQueued.current) {
+        loadQueued.current = false;
+        void loadRef.current();
+      }
     }
   }, [prefix, query, sort]);
 
@@ -101,20 +131,31 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     return () => window.removeEventListener(MOVE_EVENT, onMove);
   }, []);
 
-  const loadRef = useRef(load);
   loadRef.current = load;
   const catchUp = useCallback(async () => {
+    if (catchUpBusy.current) return;
+    catchUpBusy.current = true;
     setSyncing(true);
     try {
       await invoke("refresh");
+      setRefreshError(null);
     } catch (err) {
-      setError(shown(err));
+      setEntries((current) => entriesAfterFailure(current));
+      setRefreshError(filesLoadError(err));
     } finally {
       setSyncing(false);
+      setCatalogReady(true);
+      catchUpBusy.current = false;
     }
     await loadRef.current();
     libraryChanged();
   }, []);
+
+  const retryLoad = useCallback(() => {
+    setRefreshError(null);
+    setBrowseError(null);
+    void catchUp();
+  }, [catchUp]);
 
   useEffect(() => {
     void catchUp();
@@ -167,6 +208,36 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       .catch(() => undefined);
     return () => {
       stop = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (import.meta.env.VITE_E2E === "1") return;
+    let stop = false;
+    let unlisten: (() => void) | undefined;
+    let timer: number | undefined;
+    const reload = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void loadRef.current();
+      }, 120);
+    };
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ loaded: number; page: number; done: boolean }>("catalog-progress", (event) => {
+          setCatalogLoaded(event.payload.loaded);
+          reload();
+        }),
+      )
+      .then((fn) => {
+        if (stop) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+      if (timer) window.clearTimeout(timer);
       unlisten?.();
     };
   }, []);
@@ -752,9 +823,22 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             <p>{activityLabel(activity.label, activity.done, activity.total)}</p>
           </div>
         )}
-        {error && <p className="error">{error}</p>}
-        {(entries === null || (syncing && entries.length === 0)) && <p className="lede">Loading your files…</p>}
-        {entries?.length === 0 && !activity && !syncing && (
+        {error && (
+          <div className="banner" role="alert">
+            <p>{error}</p>
+            <button className="btn" type="button" onClick={retryLoad}>Retry</button>
+          </div>
+        )}
+        {filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
+          <div className="banner progress" role="status">
+            <Loader2 size={16} className="spin" />
+            <p>{filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
+          </div>
+        )}
+        {filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
+          <p className="lede">{filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
+        )}
+        {entries?.length === 0 && !activity && !syncing && !error && (
           <div className="empty">
             <div>
               {!query && <Lockup variant="mark" />}

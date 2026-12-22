@@ -55,7 +55,9 @@ pub use optimize::{
     uploads_allowed_for_optimize, OptimizeApplyOutcome, OptimizePlan, OptimizeRates,
 };
 pub use pack::{is_packable, plan_optimize_batches, plan_upload_batches, UploadBatch};
-pub use store::{ObjectLayout, ObjectStore, PackedFile, SlabSlice, StoreError};
+pub use store::{
+    CatalogPage, CatalogProgress, ObjectLayout, ObjectStore, PackedFile, SlabSlice, StoreError,
+};
 pub use sync::{
     SyncConflict, SyncMode, SyncRoot, SyncRootStatus, SyncSupervisor, LOW_BALANCE_PAUSE,
 };

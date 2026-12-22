@@ -417,11 +417,25 @@ impl Desktop {
         }
         let _ = self.db.set_meta("account_id", &saved.account_id);
         engine.start();
+        if let Some(app) = APP.get() {
+            let app = app.clone();
+            engine.set_catalog_progress(Arc::new(move |tick| {
+                let done = tick.done;
+                let _ = app.emit("catalog-progress", tick);
+                if done {
+                    refresh_mounted_drive(&app);
+                }
+            }));
+        }
         // The file list can be large. Show the window from the catalog already
-        // on disk, and catch up in the background.
+        // on disk, and catch up in the background. Folder sync waits for this
+        // listing instead of starting a second full read.
+        let gate_gen = self.db.catalog_gate().begin();
         let refresher = Arc::clone(&engine);
+        let catalog_db = Arc::clone(&self.db);
         tokio::spawn(async move {
             let _ = refresher.refresh().await;
+            catalog_db.catalog_gate().end(gate_gen);
         });
         self.sync.attach_store(store.clone());
         self.sync.start();
@@ -485,6 +499,7 @@ impl Desktop {
         if let Some(engine) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             engine.stop();
         }
+        self.db.catalog_gate().reset();
         if let Some(stream) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take() {
             stream.stop();
         }
@@ -1274,7 +1289,15 @@ struct PlaceDto {
 
 #[tauri::command]
 async fn refresh(state: State<'_, Desktop>) -> Result<(), String> {
-    state.engine()?.refresh().await.map_err(ui_err)
+    state.engine()?.refresh().await.map_err(ui_err)?;
+    state.drive.refresh_catalog();
+    Ok(())
+}
+
+fn refresh_mounted_drive(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Desktop>() {
+        state.drive.refresh_catalog();
+    }
 }
 
 #[tauri::command]

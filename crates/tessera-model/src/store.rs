@@ -518,6 +518,31 @@ pub struct SyncBatch {
     pub cursor: Option<String>,
 }
 
+/// One listing page, already folded into live rows and deletions.
+#[derive(Debug, Clone)]
+pub struct CatalogPage {
+    pub upserts: Vec<ObjectRecord>,
+    pub deleted: Vec<String>,
+    /// Cursor after this page. The engine saves it only after the listing finishes.
+    pub cursor: Option<String>,
+    pub page: usize,
+    pub loaded: usize,
+    pub done: bool,
+    /// True when this listing started without a saved cursor.
+    pub full: bool,
+}
+
+/// Progress after a listing page is saved locally.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CatalogProgress {
+    pub loaded: usize,
+    pub page: usize,
+    pub done: bool,
+}
+
+pub type CatalogPageFn = Arc<dyn Fn(CatalogPage) -> Result<(), StoreError> + Send + Sync>;
+pub type CatalogProgressFn = Arc<dyn Fn(CatalogProgress) + Send + Sync>;
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     async fn upload(
@@ -554,6 +579,36 @@ pub trait ObjectStore: Send + Sync {
             deleted: Vec::new(),
             cursor: None,
         })
+    }
+
+    /// Hand each listing page to `on_page` as soon as it arrives.
+    ///
+    /// The default path asks [`sync_catalog`] once, so stores that already
+    /// return a finished batch keep working. A store that can page should
+    /// override this and leave the saved cursor untouched until the last page.
+    async fn stream_catalog(
+        &self,
+        cursor: Option<String>,
+        on_page: CatalogPageFn,
+    ) -> Result<Option<String>, StoreError> {
+        let batch = self.sync_catalog(cursor.clone()).await?;
+        let full = batch.replace.is_some();
+        let (upserts, deleted) = match batch.replace {
+            Some(rows) => (rows, Vec::new()),
+            None => (batch.upserts, batch.deleted),
+        };
+        let loaded = upserts.len();
+        let next = batch.cursor.clone().or(cursor);
+        on_page(CatalogPage {
+            upserts,
+            deleted,
+            cursor: next.clone(),
+            page: 1,
+            loaded,
+            done: true,
+            full,
+        })?;
+        Ok(next)
     }
 
     /// Whether the service still has this object. `Ok(false)` means it is gone.

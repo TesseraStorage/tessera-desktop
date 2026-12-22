@@ -6,11 +6,78 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
+use tokio::sync::Notify;
 
 use crate::catalog::{assign_versions, ObjectKind, ObjectRecord};
+
+/// Tracks whether a catalog listing is writing pages right now.
+#[derive(Default)]
+pub struct CatalogGate {
+    active: AtomicUsize,
+    generation: AtomicU64,
+    notify: Notify,
+}
+
+impl CatalogGate {
+    pub fn begin(&self) -> u64 {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn end(&self, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        loop {
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let current = self.active.load(Ordering::SeqCst);
+            if current == 0 {
+                self.notify.notify_waiters();
+                return;
+            }
+            if self
+                .active
+                .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if current == 1 {
+                    self.notify.notify_waiters();
+                }
+                return;
+            }
+        }
+    }
+
+    pub fn reset(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.active.store(0, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0
+    }
+
+    pub async fn wait_until_idle(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if !self.is_active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -23,6 +90,7 @@ pub enum DbError {
 pub struct Database {
     conn: Mutex<Connection>,
     path: PathBuf,
+    catalog_gate: CatalogGate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +185,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
+            catalog_gate: CatalogGate::default(),
         };
         db.recover_interrupted_jobs()?;
         Ok(db)
@@ -284,6 +353,10 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn catalog_gate(&self) -> &CatalogGate {
+        &self.catalog_gate
     }
 
     pub fn catalog_stamp(&self) -> Result<String, DbError> {
@@ -703,6 +776,53 @@ mod tests {
         db.clear_user_data().unwrap();
         assert!(db.objects().unwrap().is_empty());
         assert_eq!(db.sync_root_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn catalog_and_cursor_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_object(crate::catalog::ObjectRecord {
+                object_id: "keep".into(),
+                remote_path: "keep.txt".into(),
+                logical_path: "keep.txt".into(),
+                sha256: "ab".repeat(32),
+                size: 4,
+                mtime: None,
+                remote_updated: "2026-01-01T00:00:00Z".into(),
+                kind: crate::catalog::ObjectKind::File,
+                version: 1,
+                local_path: None,
+                local_sha256: None,
+                local_size: None,
+                local_mtime: None,
+            })
+            .unwrap();
+            db.set_meta("objects_cursor", "saved-cursor").unwrap();
+            db.set_meta("account_id", "acct-a").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.objects().unwrap().len(), 1);
+        assert_eq!(
+            db.meta("objects_cursor").unwrap().as_deref(),
+            Some("saved-cursor")
+        );
+        assert_eq!(db.meta("account_id").unwrap().as_deref(), Some("acct-a"));
+    }
+
+    #[test]
+    fn catalog_gate_ignores_end_from_an_older_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let old = db.catalog_gate().begin();
+        db.catalog_gate().reset();
+        let current = db.catalog_gate().begin();
+        db.catalog_gate().end(old);
+        assert!(db.catalog_gate().is_active());
+        db.catalog_gate().end(current);
+        assert!(!db.catalog_gate().is_active());
     }
 
     #[test]
