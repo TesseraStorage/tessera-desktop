@@ -28,10 +28,7 @@ pub fn reply_ok(ok: Option<bool>) -> bool {
 
 pub fn map_provider_error(detail: &str) -> ProviderErrorKind {
     let lower = detail.to_ascii_lowercase();
-    if lower.contains("no such file")
-        || lower.contains("not found")
-        || lower.contains("enoent")
-    {
+    if lower.contains("no such file") || lower.contains("not found") || lower.contains("enoent") {
         ProviderErrorKind::NoSuchItem
     } else if lower.contains("sign in")
         || lower.contains("not authenticated")
@@ -50,6 +47,10 @@ pub fn map_provider_error(detail: &str) -> ProviderErrorKind {
     }
 }
 
+pub fn sync_anchor_expired(detail: &str) -> bool {
+    detail.to_ascii_lowercase().contains("sync anchor expired")
+}
+
 pub fn registration_already_exists(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("already exists")
@@ -59,6 +60,21 @@ pub fn registration_already_exists(detail: &str) -> bool {
 
 pub fn registration_wait_failed(finished: bool, helper_failed: bool) -> bool {
     !finished || helper_failed
+}
+
+/// Resolve a File Provider identifier to a drive path.
+/// Unknown object IDs are missing items, never the drive root.
+pub fn resolve_item_id(
+    id: &str,
+    lookup_object_path: impl Fn(&str) -> Option<String>,
+) -> Result<String, &'static str> {
+    if id.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(rest) = id.strip_prefix("dir:").or_else(|| id.strip_prefix("path:")) {
+        return Ok(rest.to_string());
+    }
+    lookup_object_path(id).ok_or("no such file or directory")
 }
 
 pub fn item_identifier(object_id: &str, path: &str, dir: bool) -> String {
@@ -339,9 +355,7 @@ mod tests {
 
     #[test]
     fn domain_already_exists_is_success() {
-        assert!(registration_already_exists(
-            "The domain already exists."
-        ));
+        assert!(registration_already_exists("The domain already exists."));
         assert!(!registration_already_exists("permission denied"));
     }
 
@@ -357,6 +371,19 @@ mod tests {
         assert_eq!(item_identifier("abc", "docs/a.txt", false), "abc");
         assert_eq!(item_identifier("", "docs", true), "dir:docs");
         assert_eq!(parse_change_anchor(&change_anchor(7)), 7);
+        assert_eq!(resolve_item_id("dir:docs", |_| None).unwrap(), "docs");
+        assert_eq!(
+            resolve_item_id("abc", |id| (id == "abc").then(|| "docs/a.txt".into())).unwrap(),
+            "docs/a.txt"
+        );
+        assert_eq!(
+            resolve_item_id("missing", |_| None).unwrap_err(),
+            "no such file or directory"
+        );
+        assert_ne!(
+            resolve_item_id("missing", |_| None).ok().as_deref(),
+            Some("")
+        );
     }
 
     #[test]

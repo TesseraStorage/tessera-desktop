@@ -192,7 +192,10 @@ fn entry_dto(info: crate::fs::Info) -> EntryDto {
 }
 
 fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
-    let path = resolve_path(vfs, req.path.as_deref(), req.id.as_deref());
+    let path = match resolve_path(vfs, req.path.as_deref(), req.id.as_deref()) {
+        Ok(path) => path,
+        Err(reply) => return reply,
+    };
     match req.op.as_str() {
         "readdir" => match vfs.readdir(&path) {
             Ok(list) => Reply {
@@ -284,16 +287,19 @@ fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
                 .as_deref()
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0);
-            let (cursor, updated, deleted) = vfs.changes_since(from);
+            let changes = vfs.changes_since(from);
+            if changes.expired {
+                return fail_detail("changes", "sync anchor expired");
+            }
             Reply {
                 ok: true,
                 error: None,
                 code: None,
-                entries: Some(updated.into_iter().map(entry_dto).collect()),
+                entries: Some(changes.updated.into_iter().map(entry_dto).collect()),
                 entry: None,
                 file: None,
-                cursor: Some(cursor),
-                deleted: Some(deleted),
+                cursor: Some(changes.cursor),
+                deleted: Some(changes.deleted),
             }
         }
         "cursor" => Reply {
@@ -310,22 +316,22 @@ fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
     }
 }
 
-fn resolve_path(vfs: &Arc<Vfs>, path: Option<&str>, id: Option<&str>) -> String {
+fn resolve_path(vfs: &Arc<Vfs>, path: Option<&str>, id: Option<&str>) -> Result<String, Reply> {
     if let Some(path) = path.filter(|p| !p.is_empty()) {
-        return path.to_string();
+        return Ok(path.to_string());
     }
     let Some(id) = id.filter(|value| !value.is_empty()) else {
-        return String::new();
+        return Ok(String::new());
     };
-    if let Some(rest) = id.strip_prefix("dir:").or_else(|| id.strip_prefix("path:")) {
-        return rest.to_string();
-    }
-    if let Ok(list) = vfs.store().list() {
-        if let Some(obj) = list.into_iter().find(|obj| obj.id == id) {
-            return obj.path;
-        }
-    }
-    String::new()
+    crate::macos_proto::resolve_item_id(id, |object_id| {
+        vfs.store()
+            .list()
+            .ok()?
+            .into_iter()
+            .find(|obj| obj.id == object_id)
+            .map(|obj| obj.path)
+    })
+    .map_err(|detail| fail_detail("stat", detail))
 }
 
 fn ok() -> Reply {
@@ -352,7 +358,10 @@ fn fail_detail(op: &str, detail: &str) -> Reply {
     Reply {
         ok: reply.ok,
         error: reply.error,
-        code: Some(format!("{:?}", crate::macos_proto::map_provider_error(detail))),
+        code: Some(format!(
+            "{:?}",
+            crate::macos_proto::map_provider_error(detail)
+        )),
         entries: None,
         entry: None,
         file: None,
@@ -398,7 +407,10 @@ fn helper_stdout(args: &[&str]) -> Option<String> {
     if !helper.exists() {
         return None;
     }
-    let output = std::process::Command::new(helper).args(args).output().ok()?;
+    let output = std::process::Command::new(helper)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.stderr.is_empty() {
         tessera_model::log_line(&format!(
             "Drive helper: {}",

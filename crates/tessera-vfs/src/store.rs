@@ -99,6 +99,13 @@ impl MemStore {
     pub fn fail_uploads_for(&self, path: &str) {
         self.fail_paths.lock().insert(path.to_string());
     }
+
+    pub fn remove(&self, path: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(id) = inner.by_path.remove(path) {
+            inner.objects.remove(&id);
+        }
+    }
 }
 
 impl Default for MemStore {
@@ -143,10 +150,7 @@ impl VfsStore for MemStore {
     fn read_range(&self, obj: &VfsObject, offset: u64, length: u64) -> Result<Vec<u8>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let inner = self.inner.lock();
-        let stored = inner
-            .objects
-            .get(&obj.id)
-            .ok_or(VfsError::NotFound)?;
+        let stored = inner.objects.get(&obj.id).ok_or(VfsError::NotFound)?;
         let start = offset as usize;
         if start >= stored.content.len() {
             return Ok(Vec::new());
@@ -198,4 +202,3 @@ impl VfsStore for MemStore {
 pub fn hash_bytes(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
-

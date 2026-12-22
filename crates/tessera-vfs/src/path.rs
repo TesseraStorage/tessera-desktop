@@ -76,8 +76,13 @@ pub fn is_junk(p: &str) -> bool {
             base
         }
     };
-    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".localized")
-        || name.starts_with("._")
+    matches!(
+        name,
+        ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".localized"
+    ) || name.starts_with("._")
+        || name.starts_with("~$")
+        || name.starts_with(".~lock.")
+        || name.to_ascii_lowercase().ends_with(".tmp")
 }
 
 pub fn folder_placeholder(dir: &str) -> String {
@@ -111,11 +116,7 @@ pub fn sanitize_device(s: &str) -> String {
     }
     let mut out = String::new();
     for r in s.chars() {
-        if (r as u32) < 32
-            || r as u32 == 127
-            || "<>:\"/\\|?*".contains(r)
-            || r.is_whitespace()
-        {
+        if (r as u32) < 32 || r as u32 == 127 || "<>:\"/\\|?*".contains(r) || r.is_whitespace() {
             out.push('-');
         } else {
             out.push(r);
@@ -181,6 +182,7 @@ pub fn case_fold_key(path: &str) -> String {
 /// other a conflict name so a case-insensitive disk never silently overwrites.
 pub fn disambiguate_case_collisions(paths: &[String]) -> Vec<(String, String)> {
     let mut seen: HashMap<String, String> = HashMap::new();
+    let mut used: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     for path in paths {
         let key = case_fold_key(path);
@@ -188,13 +190,23 @@ pub fn disambiguate_case_collisions(paths: &[String]) -> Vec<(String, String)> {
             if kept != path {
                 let parent = parent_path(path);
                 let name = base_name(path);
-                let renamed = join_path(parent, &conflict_name(name, "drive", "case", 1));
+                let mut n = 1u32;
+                let renamed = loop {
+                    let candidate = join_path(parent, &conflict_name(name, "drive", "case", n));
+                    let candidate_key = case_fold_key(&candidate);
+                    if !used.contains_key(&candidate_key) {
+                        break candidate;
+                    }
+                    n = n.saturating_add(1);
+                };
+                used.insert(case_fold_key(&renamed), renamed.clone());
                 out.push((path.clone(), renamed));
                 continue;
             }
         } else {
             seen.insert(key, path.clone());
         }
+        used.insert(case_fold_key(path), path.clone());
         out.push((path.clone(), path.clone()));
     }
     out
@@ -213,6 +225,10 @@ mod tests {
         assert!(is_junk("folder/._Icon"));
         assert!(is_junk("Thumbs.db"));
         assert!(is_junk("desktop.ini"));
+        assert!(is_junk("~$report.docx"));
+        assert!(is_junk("docs/.~lock.notes.odt#"));
+        assert!(is_junk("sheet.tmp"));
+        assert!(!is_junk("report.docx"));
         assert_eq!(
             conflict_name("report.pdf", "Mac Book", "2026-12-21", 1),
             "report (conflict Mac-Book 2026-12-21).pdf"
@@ -237,5 +253,19 @@ mod tests {
         assert_ne!(mapped[1].1, "README.txt");
         assert!(mapped[1].1.to_lowercase().contains("conflict"));
         assert_eq!(mapped[2], ("notes.txt".into(), "notes.txt".into()));
+    }
+
+    #[test]
+    fn case_collisions_increment_until_the_name_is_unique() {
+        let mapped = disambiguate_case_collisions(&[
+            "Readme.txt".into(),
+            "README.txt".into(),
+            "readme.txt".into(),
+        ]);
+        let names: Vec<&str> = mapped.iter().map(|(_, to)| to.as_str()).collect();
+        let unique: std::collections::HashSet<_> = names.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "got {names:?}");
+        assert_eq!(mapped[0].1, "Readme.txt");
+        assert_ne!(mapped[1].1, mapped[2].1);
     }
 }

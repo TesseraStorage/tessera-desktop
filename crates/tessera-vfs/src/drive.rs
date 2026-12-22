@@ -150,7 +150,9 @@ impl DriveSupervisor {
         let mountpoint = self.mountpoint();
         if !cfg!(target_os = "macos") {
             std::fs::create_dir_all(&mountpoint).map_err(|_| {
-                VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
+                VfsError::Message(
+                    "Tessera Drive couldn't start on this computer. Try again.".into(),
+                )
             })?;
         }
         let opts = Options {
@@ -224,6 +226,10 @@ impl DriveSupervisor {
         let _ = std::fs::create_dir_all(self.root.join("drive-cache"));
     }
 
+    pub fn staging_has_unsynced(&self) -> bool {
+        dir_has_files(&self.root.join("drive-staging"))
+    }
+
     pub fn wipe_cache_only(&self) {
         let _ = std::fs::remove_dir_all(self.root.join("drive-cache"));
         let _ = std::fs::create_dir_all(self.root.join("drive-cache"));
@@ -237,12 +243,18 @@ impl DriveSupervisor {
             .join("drive-unsynced")
             .join(sanitize_account(account_id));
         let _ = std::fs::create_dir_all(dest.parent().unwrap_or(&self.root));
-        if dest.exists() {
-            let _ = std::fs::remove_dir_all(&dest);
+        if !staging.exists() {
+            return dest;
         }
-        if staging.exists() && std::fs::rename(&staging, &dest).is_err() {
-            let _ = copy_dir(&staging, &dest);
+        if !dest.exists() {
+            if std::fs::rename(&staging, &dest).is_err() {
+                let _ = copy_dir(&staging, &dest);
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            return dest;
         }
+        let _ = merge_dir(&staging, &dest);
+        let _ = std::fs::remove_dir_all(&staging);
         dest
     }
 
@@ -302,6 +314,63 @@ fn sanitize_account(account_id: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn dir_has_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            return true;
+        }
+        if path.is_dir() && dir_has_files(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unique_child(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut dest = dir.join(name);
+    if !dest.exists() {
+        return dest;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    for n in 1..10_000 {
+        dest = dir.join(format!("{stem}-{n}{ext}"));
+        if !dest.exists() {
+            return dest;
+        }
+    }
+    dir.join(format!("{stem}-kept{ext}"))
+}
+
+fn merge_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = unique_child(to, &entry.file_name());
+        if entry.path().is_dir() {
+            if dest.exists() {
+                merge_dir(&entry.path(), &dest)?;
+            } else if std::fs::rename(entry.path(), &dest).is_err() {
+                copy_dir(&entry.path(), &dest)?;
+            }
+        } else if std::fs::rename(entry.path(), &dest).is_err() {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -498,5 +567,47 @@ mod tests {
             std::fs::read(dir.path().join("drive-staging").join("keep.bin")).unwrap(),
             b"unsynced"
         );
+    }
+
+    #[test]
+    fn a_second_preserve_keeps_files_from_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = DriveSupervisor::new(dir.path().to_path_buf());
+        let staging = dir.path().join("drive-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("first.bin"), b"one").unwrap();
+        drive.preserve_unsynced("acct-1");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("second.bin"), b"two").unwrap();
+        let kept = drive.preserve_unsynced("acct-1");
+        let first = kept.join("first.bin");
+        let nested_first = std::fs::read_dir(&kept).unwrap().flatten().any(|entry| {
+            entry.path().join("first.bin").is_file() || entry.file_name() == "first.bin"
+        });
+        assert!(
+            first.is_file() || nested_first,
+            "the first preserved file must still be on disk"
+        );
+        assert!(
+            kept.join("second.bin").is_file()
+                || std::fs::read_dir(&kept).unwrap().flatten().any(|entry| {
+                    entry.path().join("second.bin").is_file() || entry.file_name() == "second.bin"
+                })
+        );
+        assert_eq!(
+            std::fs::read(kept.join("first.bin")).ok().as_deref(),
+            Some(&b"one"[..])
+        );
+    }
+
+    #[test]
+    fn leftover_staging_is_detected_when_drive_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = DriveSupervisor::new(dir.path().to_path_buf());
+        assert!(!drive.staging_has_unsynced());
+        let staging = dir.path().join("drive-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("keep.bin"), b"unsynced").unwrap();
+        assert!(drive.staging_has_unsynced());
     }
 }

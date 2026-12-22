@@ -21,6 +21,8 @@ pub enum VfsError {
     Invalid,
     #[error("the drive is closed")]
     Closed,
+    #[error("sync anchor expired")]
+    AnchorExpired,
     #[error("{0}")]
     Message(String),
 }

@@ -613,8 +613,8 @@ impl FuseSession {
         if !linux_fuse_runtime_ready() {
             return Err(Error::new(ErrorKind::NotFound, FUSE_NEEDED_MESSAGE));
         }
-        std::fs::create_dir_all(mountpoint)?;
         recover_stale_mount(mountpoint);
+        std::fs::create_dir_all(mountpoint)?;
         let fs = FuseDrive::new(vfs);
         let session = fuser::spawn_mount2(
             fs,

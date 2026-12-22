@@ -126,63 +126,44 @@ impl SdkStore {
     }
 
     async fn read_events(&self, start: Option<ObjectsCursor>) -> Result<EventPage, StoreError> {
-        let mut cursor_after = start.as_ref().map(|cursor| cursor.after);
-        let mut cursor_id = start.as_ref().map(|cursor| cursor.id);
         let mut live: HashMap<String, (ObjectRecord, DateTime<Utc>)> = HashMap::new();
         let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut mark = start
             .as_ref()
             .map(|cursor| cursor_token(cursor.after, &cursor.id));
-        loop {
-            let cursor = match (cursor_after, cursor_id) {
-                (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
-                _ => None,
-            };
-            let events = match self.sdk.object_events(cursor, Some(100)).await {
-                Ok(events) => events,
-                Err(err) => {
-                    if mark.is_some() {
-                        break;
-                    }
-                    return Err(list_err(err));
-                }
-            };
-            if events.is_empty() {
-                break;
-            }
-            let last = events.last().unwrap();
-            if cursor_after == Some(last.updated_at) && cursor_id == Some(last.id) {
-                break;
-            }
-            cursor_after = Some(last.updated_at);
-            cursor_id = Some(last.id);
+        let events = collect_listing_pages(start, |cursor| {
+            let sdk = self.sdk.clone();
+            async move { sdk.object_events(cursor, Some(100)).await }
+        })
+        .await?;
+        if let Some(last) = events.last() {
             mark = Some(cursor_token(last.updated_at, &last.id));
-            for event in &events {
-                let id = hash_hex(&event.id);
-                if event.deleted || event.object.is_none() {
-                    deleted
-                        .entry(id)
-                        .and_modify(|t| {
-                            if event.updated_at > *t {
-                                *t = event.updated_at;
-                            }
-                        })
-                        .or_insert(event.updated_at);
-                    continue;
-                }
-                let Some(object) = &event.object else {
-                    continue;
-                };
-                let path = match metadata::decode_metadata(&object.metadata) {
-                    Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
-                    _ => continue,
-                };
-                let record = record_from_parts(id.clone(), &path, object, event.updated_at);
-                match live.get(&id) {
-                    Some((_, prev)) if *prev > event.updated_at => {}
-                    _ => {
-                        live.insert(id, (record, event.updated_at));
-                    }
+        }
+        for event in &events {
+            let id = hash_hex(&event.id);
+            if event.deleted || event.object.is_none() {
+                deleted
+                    .entry(id)
+                    .and_modify(|t| {
+                        if event.updated_at > *t {
+                            *t = event.updated_at;
+                        }
+                    })
+                    .or_insert(event.updated_at);
+                continue;
+            }
+            let Some(object) = &event.object else {
+                continue;
+            };
+            let path = match metadata::decode_metadata(&object.metadata) {
+                Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
+                _ => continue,
+            };
+            let record = record_from_parts(id.clone(), &path, object, event.updated_at);
+            match live.get(&id) {
+                Some((_, prev)) if *prev > event.updated_at => {}
+                _ => {
+                    live.insert(id, (record, event.updated_at));
                 }
             }
         }
@@ -495,7 +476,8 @@ impl ObjectStore for SdkStore {
         for (mut object, file) in objects.into_iter().zip(files.iter()) {
             object.metadata = metadata::encode_metadata(&file.meta)
                 .map_err(|err| StoreError::Message(err.to_string()))?;
-            match tokio::time::timeout(Duration::from_secs(360), session.pin_object(&object)).await {
+            match tokio::time::timeout(Duration::from_secs(360), session.pin_object(&object)).await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => return Err(upload_err(err)),
                 Err(_) => {
@@ -510,78 +492,57 @@ impl ObjectStore for SdkStore {
     }
 
     async fn list_layouts(&self) -> Result<Vec<ObjectLayout>, StoreError> {
-        let mut cursor_after = None;
-        let mut cursor_id = None;
         let mut live: HashMap<String, (ObjectLayout, DateTime<Utc>)> = HashMap::new();
         let mut deleted: HashMap<String, DateTime<Utc>> = HashMap::new();
-        loop {
-            let cursor = match (cursor_after, cursor_id) {
-                (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
-                _ => None,
-            };
-            let events = match self.sdk.object_events(cursor, Some(100)).await {
-                Ok(events) => events,
-                Err(err) => {
-                    if cursor_after.is_some() {
-                        break;
-                    }
-                    return Err(list_err(err));
-                }
-            };
-            if events.is_empty() {
-                break;
+        let events = collect_listing_pages(None, |cursor| {
+            let sdk = self.sdk.clone();
+            async move { sdk.object_events(cursor, Some(100)).await }
+        })
+        .await?;
+        for event in &events {
+            let id = hash_hex(&event.id);
+            if event.deleted || event.object.is_none() {
+                deleted
+                    .entry(id)
+                    .and_modify(|t| {
+                        if event.updated_at > *t {
+                            *t = event.updated_at;
+                        }
+                    })
+                    .or_insert(event.updated_at);
+                continue;
             }
-            let last = events.last().unwrap();
-            if cursor_after == Some(last.updated_at) && cursor_id == Some(last.id) {
-                break;
-            }
-            cursor_after = Some(last.updated_at);
-            cursor_id = Some(last.id);
-            for event in &events {
-                let id = hash_hex(&event.id);
-                if event.deleted || event.object.is_none() {
-                    deleted
-                        .entry(id)
-                        .and_modify(|t| {
-                            if event.updated_at > *t {
-                                *t = event.updated_at;
-                            }
-                        })
-                        .or_insert(event.updated_at);
-                    continue;
-                }
-                let Some(object) = &event.object else {
-                    continue;
-                };
-                let path = match metadata::decode_metadata(&object.metadata) {
-                    Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
-                    _ => continue,
-                };
-                let meta = metadata::decode_metadata(&object.metadata).ok();
-                let layout = ObjectLayout {
-                    object_id: id.clone(),
-                    path,
-                    size: meta
-                        .as_ref()
-                        .map(|m| m.size)
-                        .unwrap_or(object.size() as i64),
-                    sha256: meta.as_ref().map(|m| m.sha256.clone()).unwrap_or_default(),
-                    machine: meta.as_ref().map(|m| m.machine.clone()).unwrap_or_default(),
-                    root: meta.map(|m| m.root).unwrap_or_default(),
-                    slabs: object
-                        .slabs()
-                        .iter()
-                        .map(|slab| SlabSlice {
-                            id: hash_hex(&slab.digest()),
-                            length: slab.length,
-                        })
-                        .collect(),
-                };
-                match live.get(&id) {
-                    Some((_, prev)) if *prev > event.updated_at => {}
-                    _ => {
-                        live.insert(id, (layout, event.updated_at));
-                    }
+            let Some(object) = &event.object else {
+                continue;
+            };
+            let path = match metadata::decode_metadata(&object.metadata) {
+                Ok(meta) if !meta.path.is_empty() => meta.path.replace('\\', "/"),
+                _ => continue,
+            };
+            let meta = metadata::decode_metadata(&object.metadata).ok();
+            let layout = ObjectLayout {
+                object_id: id.clone(),
+                path,
+                size: meta
+                    .as_ref()
+                    .map(|m| m.size)
+                    .unwrap_or(object.size() as i64),
+                sha256: meta.as_ref().map(|m| m.sha256.clone()).unwrap_or_default(),
+                machine: meta.as_ref().map(|m| m.machine.clone()).unwrap_or_default(),
+                root: meta.map(|m| m.root).unwrap_or_default(),
+                slabs: object
+                    .slabs()
+                    .iter()
+                    .map(|slab| SlabSlice {
+                        id: hash_hex(&slab.digest()),
+                        length: slab.length,
+                    })
+                    .collect(),
+            };
+            match live.get(&id) {
+                Some((_, prev)) if *prev > event.updated_at => {}
+                _ => {
+                    live.insert(id, (layout, event.updated_at));
                 }
             }
         }
@@ -906,6 +867,39 @@ fn list_err(err: impl ToString) -> StoreError {
     StoreError::remote(tessera_model::store::plain_list_error(&text), text)
 }
 
+/// Collect listing pages. A failure on any page is an error, never a partial list.
+async fn collect_listing_pages<E, Fetch, Fut>(
+    start: Option<ObjectsCursor>,
+    mut fetch: Fetch,
+) -> Result<Vec<tessera_storage::ObjectEvent>, StoreError>
+where
+    E: ToString,
+    Fetch: FnMut(Option<ObjectsCursor>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<tessera_storage::ObjectEvent>, E>>,
+{
+    let mut cursor_after = start.as_ref().map(|cursor| cursor.after);
+    let mut cursor_id = start.as_ref().map(|cursor| cursor.id);
+    let mut all = Vec::new();
+    loop {
+        let cursor = match (cursor_after, cursor_id) {
+            (Some(after), Some(id)) => Some(ObjectsCursor { after, id }),
+            _ => None,
+        };
+        let events = fetch(cursor).await.map_err(list_err)?;
+        if events.is_empty() {
+            break;
+        }
+        let last = events.last().unwrap();
+        if cursor_after == Some(last.updated_at) && cursor_id == Some(last.id) {
+            break;
+        }
+        cursor_after = Some(last.updated_at);
+        cursor_id = Some(last.id);
+        all.extend(events);
+    }
+    Ok(all)
+}
+
 fn store_err(err: impl ToString) -> StoreError {
     let text = err.to_string();
     if text.to_lowercase().contains("cancel") {
@@ -1029,7 +1023,13 @@ mod tests {
 
         let store_a = {
             let places = book.lock().unwrap();
-            let mut out: Vec<_> = places.by_job.get("job-a").unwrap().values().cloned().collect();
+            let mut out: Vec<_> = places
+                .by_job
+                .get("job-a")
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
             out.sort_by_key(|place| place.pieces);
             out
         };
@@ -1057,6 +1057,52 @@ mod tests {
     fn listing_errors_keep_the_raw_status() {
         let err = list_err("app error: indexd responded with an error: HTTP 401 expired");
         assert_eq!(err.to_string(), tessera_model::store::LIST_FAILED_MESSAGE);
+        assert!(err.is_auth());
+        assert!(err.raw().contains("HTTP 401"));
+    }
+
+    fn fake_event(n: u8) -> tessera_storage::ObjectEvent {
+        let mut id = [0u8; 32];
+        id[31] = n;
+        tessera_storage::ObjectEvent {
+            id: tessera_storage::Hash256::new(id),
+            deleted: true,
+            updated_at: Utc::now(),
+            object: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_later_page_is_not_returned_as_a_partial_list() {
+        let mut calls = 0u8;
+        let err = collect_listing_pages(None, |_| {
+            calls += 1;
+            let page = calls;
+            async move {
+                if page == 1 {
+                    Ok(vec![fake_event(1)])
+                } else {
+                    Err("timed out")
+                }
+            }
+        })
+        .await
+        .expect_err("a later page failure must not look like a finished list");
+        assert_eq!(err.to_string(), tessera_model::store::LIST_FAILED_MESSAGE);
+        assert!(err.raw().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn incremental_listing_401_is_propagated_as_auth() {
+        let start = ObjectsCursor {
+            after: Utc::now(),
+            id: tessera_storage::Hash256::new([7u8; 32]),
+        };
+        let err = collect_listing_pages(Some(start), |_| async {
+            Err("app error: indexd responded with an error: HTTP 401 expired")
+        })
+        .await
+        .expect_err("an incremental 401 must not look like no changes");
         assert!(err.is_auth());
         assert!(err.raw().contains("HTTP 401"));
     }

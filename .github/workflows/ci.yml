@@ -245,7 +245,33 @@ jobs:
           elif [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID || true
           fi
-          ./ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ./ui/node_modules/.bin/tauri build --bundles app
+          else
+            ./ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+          fi
+      - name: Sign and package the macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/apple-signing" ]; then
+            unset APPLE_SIGNING_IDENTITY || true
+          fi
+          app=$(echo target/release/bundle/macos/*.app)
+          test -d "$app"
+          bash scripts/sign-macos-app.sh "$app"
+          bash scripts/check-macos-drive.sh "$app"
+          mkdir -p target/release/bundle/dmg
+          arch="${{ matrix.arch }}"
+          if [ "$arch" = "x86_64" ]; then
+            dmg="target/release/bundle/dmg/Tessera_1.1.2_x64.dmg"
+          else
+            dmg="target/release/bundle/dmg/Tessera_1.1.2_aarch64.dmg"
+          fi
+          bash scripts/package-macos-dmg.sh "$app" "$dmg"
       - name: Package layout and shared libraries
         if: runner.os == 'Linux'
         run: python3 scripts/check-package-layout.py target/release/bundle
@@ -268,8 +294,8 @@ jobs:
             test -d "$app/Contents/PlugIns/TesseraFileProvider.appex"
             test -x "$app/Contents/PlugIns/TesseraFileProvider.appex/Contents/MacOS/TesseraFileProvider"
             test -x "$app/Contents/MacOS/tessera-register-domain"
-            bash scripts/sign-macos-app.sh "$app"
             bash scripts/check-macos-drive.sh "$app"
+            codesign --verify --deep --strict "$app"
             sidecar=""
             while IFS= read -r candidate; do
               base=$(basename "$candidate")

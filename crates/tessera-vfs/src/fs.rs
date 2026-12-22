@@ -69,6 +69,14 @@ pub struct Info {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChangeSet {
+    pub cursor: u64,
+    pub updated: Vec<Info>,
+    pub deleted: Vec<String>,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Status {
     pub read_only: bool,
     pub writes_paused: bool,
@@ -94,6 +102,21 @@ struct Pending {
     attempts: u32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SnapItem {
+    object_id: String,
+    size: i64,
+    sha256: String,
+    mtime_ms: u128,
+    dir: bool,
+}
+
+struct ChangeBatch {
+    cursor: u64,
+    updated: Vec<Info>,
+    deleted: Vec<String>,
+}
+
 struct Inner {
     nodes: HashMap<String, Node>,
     dirs: HashSet<String>,
@@ -102,8 +125,12 @@ struct Inner {
     paused: bool,
     closed: bool,
     cursor: u64,
-    snapshot: HashMap<String, (String, i64)>,
+    snapshot: HashMap<String, SnapItem>,
+    change_log: Vec<ChangeBatch>,
+    log_floor: u64,
 }
+
+const CHANGE_LOG_LIMIT: usize = 512;
 
 pub struct Vfs {
     store: Arc<dyn VfsStore>,
@@ -144,6 +171,8 @@ impl Vfs {
                 closed: false,
                 cursor: 1,
                 snapshot: HashMap::new(),
+                change_log: Vec::new(),
+                log_floor: 1,
             }),
             opts: Mutex::new(opts),
             queue_inflight: AtomicU64::new(0),
@@ -521,10 +550,7 @@ impl Vfs {
         let objs = self.store.list()?;
         for obj in objs {
             if obj.path == want {
-                return self
-                    .store
-                    .trash(&obj)
-                    .map_err(|e| self.note_write_err(e));
+                return self.store.trash(&obj).map_err(|e| self.note_write_err(e));
             }
         }
         Ok(())
@@ -547,7 +573,12 @@ impl Vfs {
         let mut inner = self.inner.lock();
         if inner.nodes.contains_key(&oldp) {
             if let Some(dest) = inner.nodes.get(&newp).cloned() {
-                if dest.obj.id != inner.nodes.get(&oldp).map(|n| n.obj.id.clone()).unwrap_or_default()
+                if dest.obj.id
+                    != inner
+                        .nodes
+                        .get(&oldp)
+                        .map(|n| n.obj.id.clone())
+                        .unwrap_or_default()
                 {
                     drop(inner);
                     if !dest.obj.id.is_empty() {
@@ -576,7 +607,10 @@ impl Vfs {
                 ));
                 let new_side = dest_staging.with_file_name(format!(
                     "{}.path",
-                    dest_staging.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                    dest_staging
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
                 ));
                 let _ = fs::remove_file(old_side);
                 let _ = fs::write(&new_side, newp.as_bytes());
@@ -696,7 +730,13 @@ impl Vfs {
     fn ensure_staging(&self, p: &str, trunc: bool) -> Result<()> {
         {
             let inner = self.inner.lock();
-            if inner.nodes.get(p).and_then(|n| n.staging.as_ref()).is_some() && !trunc {
+            if inner
+                .nodes
+                .get(p)
+                .and_then(|n| n.staging.as_ref())
+                .is_some()
+                && !trunc
+            {
                 return Ok(());
             }
             if !inner.nodes.contains_key(p) {
@@ -748,7 +788,12 @@ impl Vfs {
         Ok(())
     }
 
-    pub(crate) fn read_remote_at(&self, obj: &VfsObject, dest: &mut [u8], off: u64) -> Result<usize> {
+    pub(crate) fn read_remote_at(
+        &self,
+        obj: &VfsObject,
+        dest: &mut [u8],
+        off: u64,
+    ) -> Result<usize> {
         if obj.id.is_empty() || obj.size == 0 || off >= obj.size as u64 {
             return Ok(0);
         }
@@ -1028,38 +1073,53 @@ impl Vfs {
         self.inner.lock().cursor
     }
 
-    pub fn changes_since(&self, cursor: u64) -> (u64, Vec<Info>, Vec<String>) {
+    pub fn changes_since(&self, cursor: u64) -> ChangeSet {
         let inner = self.inner.lock();
+        if cursor < inner.log_floor {
+            return ChangeSet {
+                cursor: inner.cursor,
+                updated: Vec::new(),
+                deleted: Vec::new(),
+                expired: true,
+            };
+        }
         let mut updated = Vec::new();
         let mut deleted = Vec::new();
-        if cursor < inner.cursor {
-            let mut live: HashMap<String, (String, i64)> = HashMap::new();
-            for (path, node) in &inner.nodes {
-                live.insert(path.clone(), (node.obj.id.clone(), node.size));
-                let previous = inner.snapshot.get(path);
-                if previous != live.get(path) {
-                    if let Ok(info) = stat_locked(&inner, path) {
-                        updated.push(info);
-                    }
-                }
+        let mut seen_updated = HashSet::new();
+        let mut seen_deleted = HashSet::new();
+        for batch in &inner.change_log {
+            if batch.cursor <= cursor {
+                continue;
             }
-            for path in inner.snapshot.keys() {
-                if !live.contains_key(path) {
-                    deleted.push(path.clone());
+            for info in &batch.updated {
+                if seen_updated.insert(info.path.clone()) {
+                    updated.push(info.clone());
+                } else if let Some(existing) = updated.iter_mut().find(|row| row.path == info.path)
+                {
+                    *existing = info.clone();
                 }
+                seen_deleted.remove(&crate::macos_proto::item_identifier(
+                    &info.object_id,
+                    &info.path,
+                    info.dir,
+                ));
+            }
+            for id in &batch.deleted {
+                if seen_deleted.insert(id.clone()) {
+                    deleted.push(id.clone());
+                }
+                updated.retain(|info| {
+                    crate::macos_proto::item_identifier(&info.object_id, &info.path, info.dir)
+                        != *id
+                });
             }
         }
-        drop(inner);
-        if cursor < self.inner.lock().cursor {
-            let mut inner = self.inner.lock();
-            inner.snapshot = inner
-                .nodes
-                .iter()
-                .map(|(path, node)| (path.clone(), (node.obj.id.clone(), node.size)))
-                .collect();
+        ChangeSet {
+            cursor: inner.cursor,
+            updated,
+            deleted,
+            expired: false,
         }
-        let cursor_now = self.inner.lock().cursor;
-        (cursor_now, updated, deleted)
     }
 
     pub fn flush_now(&self, p: &str) -> Result<()> {
@@ -1308,16 +1368,95 @@ fn disambiguate_remote_objects(objs: Vec<VfsObject>) -> Vec<VfsObject> {
         .collect()
 }
 
+fn mtime_ms(mtime: SystemTime) -> u128 {
+    mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn live_snapshot_locked(inner: &Inner) -> HashMap<String, SnapItem> {
+    let mut live = HashMap::new();
+    for (path, node) in &inner.nodes {
+        live.insert(
+            path.clone(),
+            SnapItem {
+                object_id: node.obj.id.clone(),
+                size: node.size,
+                sha256: node.obj.sha256.clone(),
+                mtime_ms: mtime_ms(node.mtime),
+                dir: false,
+            },
+        );
+    }
+    for dir in &inner.dirs {
+        if dir.is_empty() || live.contains_key(dir) {
+            continue;
+        }
+        live.insert(
+            dir.clone(),
+            SnapItem {
+                object_id: String::new(),
+                size: 0,
+                sha256: String::new(),
+                mtime_ms: 0,
+                dir: true,
+            },
+        );
+    }
+    live
+}
+
+fn record_changes_locked(inner: &mut Inner) {
+    let live = live_snapshot_locked(inner);
+    let mut updated = Vec::new();
+    let mut deleted = Vec::new();
+    for (path, item) in &live {
+        if inner.snapshot.get(path) != Some(item) {
+            if let Ok(info) = stat_locked(inner, path) {
+                updated.push(info);
+            }
+        }
+    }
+    for (path, previous) in &inner.snapshot {
+        if !live.contains_key(path) {
+            deleted.push(crate::macos_proto::item_identifier(
+                &previous.object_id,
+                path,
+                previous.dir,
+            ));
+        }
+    }
+    inner.snapshot = live;
+    if updated.is_empty() && deleted.is_empty() {
+        return;
+    }
+    inner.change_log.push(ChangeBatch {
+        cursor: inner.cursor,
+        updated,
+        deleted,
+    });
+    while inner.change_log.len() > CHANGE_LOG_LIMIT {
+        if let Some(removed) = inner.change_log.first() {
+            inner.log_floor = removed.cursor;
+        }
+        inner.change_log.remove(0);
+    }
+}
+
 fn bump_cursor_locked(inner: &mut Inner) {
     inner.cursor = inner.cursor.saturating_add(1);
+    record_changes_locked(inner);
 }
 
 fn ingest_locked(inner: &mut Inner, obj: VfsObject) {
     if case_insensitive_drive() {
         let key = case_fold_key(&obj.path);
-        if inner.nodes.keys().any(|existing| {
-            case_fold_key(existing) == key && existing != &obj.path
-        }) {
+        if inner
+            .nodes
+            .keys()
+            .any(|existing| case_fold_key(existing) == key && existing != &obj.path)
+        {
             return;
         }
     }

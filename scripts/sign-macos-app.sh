@@ -8,6 +8,13 @@ sign_id="-"
 if [[ -n "$identity" ]]; then
   sign_id="$identity"
 fi
+# Never replace a Developer ID signature with an ad-hoc signature when a
+# signing identity is configured.
+if [[ -n "$identity" && "$sign_id" == "-" ]]; then
+  echo "A signing identity is set, so the app will not be ad-hoc signed." >&2
+  exit 1
+fi
+
 appex="$app/Contents/PlugIns/TesseraFileProvider.appex"
 helper="$app/Contents/MacOS/tessera-register-domain"
 if [[ -d "$appex" ]]; then

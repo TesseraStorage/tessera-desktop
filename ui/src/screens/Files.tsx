@@ -239,6 +239,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       }
       if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
       if (viewer !== null) return;
+      const modalOpen = menu !== null || naming || moving || uploadOpen || viewer !== null
+        || collision !== null
+        || document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop") !== null;
+      if (modalOpen) return;
       if (event.key === "/" || ((event.metaKey || event.ctrlKey) && (event.key === "f" || event.key === "k"))) {
         event.preventDefault();
         document.getElementById("search")?.focus();
@@ -247,10 +251,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         event.preventDefault();
         setSelected(entries.map((entry) => entry.path));
       }
-      const modalOpen = menu !== null || naming || moving || uploadOpen || viewer !== null
-        || collision !== null
-        || document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop") !== null;
-      if (modalOpen) return;
       if (event.key === "Delete" || event.key === "Backspace") {
         if (selected.length) trash(selected);
       }
