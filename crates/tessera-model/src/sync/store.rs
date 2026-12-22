@@ -29,6 +29,7 @@ pub struct UploadRequest {
     pub size: i64,
     pub mtime: Option<DateTime<Utc>>,
     pub root: String,
+    pub job_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -525,7 +526,7 @@ impl SyncStore for LiveSyncStore {
         let record = self
             .store
             .upload(
-                "sync",
+                &req.job_id,
                 &req.local_path,
                 &meta,
                 std::sync::Arc::new(|_, _| {}),
@@ -554,7 +555,7 @@ impl SyncStore for LiveSyncStore {
                         .map(|index| {
                             let req = &reqs[*index];
                             crate::store::PackedFile {
-                                job_id: "sync".into(),
+                                job_id: req.job_id.clone(),
                                 local: req.local_path.clone(),
                                 meta: FileMeta {
                                     name: req.name.clone(),

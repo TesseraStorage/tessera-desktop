@@ -870,7 +870,7 @@ impl SyncSupervisor {
 }
 
 fn record_transfer_job(db: &Database, root_id: &str, event: &SyncTransfer) {
-    let id = format!("sync-{root_id}-{}", job_token(&event.path));
+    let id = super::sync_transfer_job_id(root_id, &event.path);
     if !event.done {
         let job = Job {
             id: id.clone(),
@@ -904,13 +904,6 @@ fn record_transfer_job(db: &Database, root_id: &str, event: &SyncTransfer) {
     } else {
         let _ = db.set_job_status(&id, JobStatus::Failed, Some(PARTIAL_ERROR));
     }
-}
-
-fn job_token(path: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(path.as_bytes());
-    hex::encode(hasher.finalize())[..16].to_string()
 }
 
 fn default_status(root: &StoredRoot, gate: &TransferGate) -> SyncRootStatus {
@@ -1310,5 +1303,388 @@ mod tests {
             assert_eq!(supervisor.failure_count(&failing_root.id), 0);
             assert_eq!(supervisor.failure_count(&healthy_root.id), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_job_id_tests {
+    use super::*;
+    use crate::catalog::{ObjectKind, ObjectRecord};
+    use crate::store::{ObjectStore, PackedFile, StoreError};
+    use crate::sync::store::LiveSyncStore;
+    use crate::PauseGate;
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    fn expected_job_id(root_id: &str, local_rel_path: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(local_rel_path.as_bytes());
+        format!("sync-{root_id}-{}", &hex::encode(hasher.finalize())[..16])
+    }
+
+    struct RecordingStore {
+        inner: Mutex<RecordingInner>,
+    }
+
+    struct RecordingInner {
+        objects: HashMap<String, ObjectRecord>,
+        job_ids: Vec<String>,
+        packed_job_ids: Vec<String>,
+        places: HashMap<String, Vec<(f64, f64)>>,
+        seq: u64,
+    }
+
+    impl RecordingStore {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(RecordingInner {
+                    objects: HashMap::new(),
+                    job_ids: Vec::new(),
+                    packed_job_ids: Vec::new(),
+                    places: HashMap::new(),
+                    seq: 0,
+                }),
+            }
+        }
+
+        fn job_ids(&self) -> Vec<String> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .job_ids
+                .clone()
+        }
+
+        fn packed_job_ids(&self) -> Vec<String> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .packed_job_ids
+                .clone()
+        }
+
+        fn places_for(&self, job_id: &str) -> Vec<(f64, f64)> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .places
+                .get(job_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn record_upload(&self, job_id: &str, meta: &crate::metadata::FileMeta) -> ObjectRecord {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.seq += 1;
+            let seq = inner.seq;
+            inner.job_ids.push(job_id.to_string());
+            inner
+                .places
+                .entry(job_id.to_string())
+                .or_default()
+                .push((seq as f64, seq as f64 + 1.0));
+            let record = ObjectRecord {
+                object_id: format!("{:064x}", seq),
+                remote_path: meta.path.clone(),
+                logical_path: meta.path.clone(),
+                sha256: meta.sha256.clone(),
+                size: meta.size,
+                mtime: Some(meta.mtime.to_rfc3339()),
+                remote_updated: chrono::Utc::now().to_rfc3339(),
+                kind: ObjectKind::File,
+                version: 1,
+                local_path: None,
+                local_sha256: None,
+                local_size: None,
+                local_mtime: None,
+            };
+            inner.objects.insert(record.object_id.clone(), record.clone());
+            record
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RecordingStore {
+        async fn upload(
+            &self,
+            job_id: &str,
+            _local: &Path,
+            meta: &crate::metadata::FileMeta,
+            _progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+            _pause: Arc<PauseGate>,
+            _cancel: &CancellationToken,
+        ) -> Result<ObjectRecord, StoreError> {
+            Ok(self.record_upload(job_id, meta))
+        }
+
+        async fn upload_packed(
+            &self,
+            files: &[PackedFile],
+            progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+            pause: Arc<PauseGate>,
+            cancel: &CancellationToken,
+        ) -> Result<Vec<ObjectRecord>, StoreError> {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for file in files {
+                    inner.packed_job_ids.push(file.job_id.clone());
+                }
+            }
+            let mut out = Vec::with_capacity(files.len());
+            for file in files {
+                out.push(
+                    self.upload(
+                        &file.job_id,
+                        &file.local,
+                        &file.meta,
+                        Arc::clone(&progress),
+                        Arc::clone(&pause),
+                        cancel,
+                    )
+                    .await?,
+                );
+            }
+            Ok(out)
+        }
+
+        async fn download(
+            &self,
+            _object: &ObjectRecord,
+            _dest: &Path,
+            _progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+            _pause: Arc<PauseGate>,
+            _cancel: &CancellationToken,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Message("unused".into()))
+        }
+
+        async fn list_objects(&self) -> Result<Vec<ObjectRecord>, StoreError> {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .objects
+                .values()
+                .cloned()
+                .collect())
+        }
+
+        async fn object_present(&self, object_id: &str) -> Result<bool, StoreError> {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .objects
+                .contains_key(object_id))
+        }
+
+        async fn rewrite(
+            &self,
+            object: &ObjectRecord,
+            new_remote_path: &str,
+        ) -> Result<ObjectRecord, StoreError> {
+            let mut updated = object.clone();
+            updated.remote_path = new_remote_path.to_string();
+            updated.logical_path = new_remote_path.to_string();
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .objects
+                .insert(updated.object_id.clone(), updated.clone());
+            Ok(updated)
+        }
+
+        async fn delete(&self, object_id: &str) -> Result<(), StoreError> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .objects
+                .remove(object_id);
+            Ok(())
+        }
+
+        async fn open_source(
+            &self,
+            _object: &ObjectRecord,
+        ) -> Result<Arc<dyn crate::source::RangeSource>, StoreError> {
+            Err(StoreError::Message("unused".into()))
+        }
+    }
+
+    fn setup_live() -> (
+        tempfile::TempDir,
+        Arc<Database>,
+        Arc<SyncSupervisor>,
+        Arc<RecordingStore>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("library.db")).unwrap());
+        let supervisor = SyncSupervisor::new(Arc::clone(&db), "testhost");
+        let store = Arc::new(RecordingStore::new());
+        supervisor.attach_store(store.clone());
+        (dir, db, supervisor, store)
+    }
+
+    fn job_ids_in_db(db: &Database) -> HashSet<String> {
+        db.jobs().unwrap().into_iter().map(|job| job.id).collect()
+    }
+
+    #[tokio::test]
+    async fn single_sync_upload_records_the_transfer_row_id() {
+        let (dir, db, supervisor, store) = setup_live();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("notes.txt"), b"hello").unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+
+        let expected = expected_job_id(&root.id, "notes.txt");
+        assert_eq!(store.job_ids(), vec![expected.clone()]);
+        assert!(job_ids_in_db(&db).contains(&expected));
+        assert!(!store.job_ids().iter().any(|id| id == "sync"));
+        assert!(!store.places_for(&expected).is_empty());
+        assert!(store.places_for("sync").is_empty());
+    }
+
+    #[tokio::test]
+    async fn packed_sync_uploads_record_each_transfer_row_id() {
+        let (dir, db, supervisor, store) = setup_live();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("one.txt"), b"one").unwrap();
+        fs::write(local.join("two.txt"), b"two").unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+
+        let expected: HashSet<_> = ["one.txt", "two.txt"]
+            .into_iter()
+            .map(|path| expected_job_id(&root.id, path))
+            .collect();
+        let packed: HashSet<_> = store.packed_job_ids().into_iter().collect();
+        let recorded: HashSet<_> = store.job_ids().into_iter().collect();
+        assert_eq!(packed, expected);
+        assert_eq!(recorded, expected);
+        assert_eq!(job_ids_in_db(&db), expected);
+        for id in &expected {
+            assert!(!store.places_for(id).is_empty());
+        }
+        assert!(store.places_for("sync").is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_sync_upload_records_the_transfer_row_id() {
+        let (dir, db, supervisor, store) = setup_live();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        let large = vec![7u8; (crate::paths::SLAB_BYTES as usize) + 1];
+        fs::write(local.join("clip.bin"), &large).unwrap();
+        fs::write(local.join("notes.txt"), b"hello").unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+
+        let large_id = expected_job_id(&root.id, "clip.bin");
+        let small_id = expected_job_id(&root.id, "notes.txt");
+        let recorded: HashSet<_> = store.job_ids().into_iter().collect();
+        assert!(recorded.contains(&large_id));
+        assert!(recorded.contains(&small_id));
+        assert!(!recorded.contains("sync"));
+        assert!(job_ids_in_db(&db).contains(&large_id));
+        assert!(!store.places_for(&large_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn nested_path_hashes_the_synced_folder_relative_path() {
+        let (dir, db, supervisor, store) = setup_live();
+        let local = dir.path().join("Incorporation Docs");
+        fs::create_dir_all(local.join("Board")).unwrap();
+        fs::write(local.join("Board").join("notes.txt"), b"hello").unwrap();
+        let root = supervisor
+            .add_root(
+                local.to_string_lossy().into(),
+                "Incorporation Docs".into(),
+                "two-way".into(),
+            )
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+
+        let expected = expected_job_id(&root.id, "Board/notes.txt");
+        let wrong = expected_job_id(&root.id, "Incorporation Docs/Board/notes.txt");
+        assert_ne!(expected, wrong);
+        assert_eq!(store.job_ids(), vec![expected.clone()]);
+        assert!(job_ids_in_db(&db).contains(&expected));
+        assert!(!job_ids_in_db(&db).contains(&wrong));
+    }
+
+    #[tokio::test]
+    async fn resyncing_the_same_path_reuses_the_transfer_row_id() {
+        let (dir, db, supervisor, store) = setup_live();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("notes.txt"), b"hello").unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        fs::write(local.join("notes.txt"), b"hello again").unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+
+        let expected = expected_job_id(&root.id, "notes.txt");
+        assert_eq!(store.job_ids(), vec![expected.clone(), expected.clone()]);
+        assert_eq!(job_ids_in_db(&db), HashSet::from([expected]));
+    }
+
+    #[tokio::test]
+    async fn concurrent_sync_uploads_keep_distinct_places() {
+        let store = Arc::new(RecordingStore::new());
+        let live = LiveSyncStore::new(store.clone(), "testhost");
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.txt");
+        let second = dir.path().join("two.txt");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        let first_id = expected_job_id("root-a", "one.txt");
+        let second_id = expected_job_id("root-b", "two.txt");
+        let first_req = crate::sync::store::UploadRequest {
+            local_path: first,
+            rel_path: "Docs/one.txt".into(),
+            name: "one.txt".into(),
+            hash: "aa".repeat(32),
+            size: 3,
+            mtime: None,
+            root: "root-a".into(),
+            job_id: first_id.clone(),
+        };
+        let second_req = crate::sync::store::UploadRequest {
+            local_path: second,
+            rel_path: "Photos/two.txt".into(),
+            name: "two.txt".into(),
+            hash: "bb".repeat(32),
+            size: 3,
+            mtime: None,
+            root: "root-b".into(),
+            job_id: second_id.clone(),
+        };
+        let (first_out, second_out) = tokio::join!(live.upload(first_req), live.upload(second_req));
+        first_out.unwrap();
+        second_out.unwrap();
+
+        assert_eq!(
+            store.job_ids().into_iter().collect::<HashSet<_>>(),
+            HashSet::from([first_id.clone(), second_id.clone()])
+        );
+        assert_eq!(store.places_for(&first_id).len(), 1);
+        assert_eq!(store.places_for(&second_id).len(), 1);
+        assert_ne!(store.places_for(&first_id), store.places_for(&second_id));
+        assert!(store.places_for("sync").is_empty());
     }
 }

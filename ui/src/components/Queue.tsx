@@ -51,6 +51,7 @@ export function Queue({
   const [home] = useState<HomePoint | null>(() => homePoint());
   const visible = visibleTransfers(jobs);
   const mapped = visible.find((job) => job.id === mapId) ?? null;
+  const mappedFinished = mapped ? finished(mapped) : false;
 
   useEffect(() => {
     if (mapId && !jobs.some((job) => job.id === mapId)) setMapId(null);
@@ -81,12 +82,17 @@ export function Queue({
         });
     };
     load();
+    if (mappedFinished) {
+      return () => {
+        cancel = true;
+      };
+    }
     const timer = window.setInterval(load, 1000);
     return () => {
       cancel = true;
       window.clearInterval(timer);
     };
-  }, [mapId]);
+  }, [mapId, mappedFinished]);
 
   if (visible.length === 0 && !mapped) return null;
   return (
@@ -144,9 +150,11 @@ export function Queue({
             <p className="lede">{fileName(mapped.remote_path)}</p>
             <p className="lede">
               {places.length === 0
-                ? "Starting upload…"
+                ? mappedFinished
+                  ? "Location details are only shown for uploads from this session."
+                  : "Starting upload…"
                 : `Stored in ${places.length} ${places.length === 1 ? "place" : "places"}. A larger blue dot means more of the file is stored there.`}
-              {home ? " Lines start at this computer and end at those places." : ""}
+              {places.length > 0 && home ? " Lines start at this computer and end at those places." : ""}
             </p>
             {places.length > 0 && <WorldMap places={places} home={home} />}
           </div>

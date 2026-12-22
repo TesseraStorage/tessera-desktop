@@ -1086,6 +1086,7 @@ impl<'a> SyncEngine<'a> {
                 size: lf.size,
                 mtime: Some(lf.mtime),
                 root: self.cfg.id.clone(),
+                job_id: super::sync_transfer_job_id(&self.cfg.id, p),
             })
             .await?;
         let ent = self.state.entry(p);
@@ -1132,6 +1133,7 @@ impl<'a> SyncEngine<'a> {
                 size: lf.size,
                 mtime: Some(lf.mtime),
                 root: self.cfg.id.clone(),
+                job_id: super::sync_transfer_job_id(&self.cfg.id, path),
             });
             locals.push((path.clone(), lf));
         }
@@ -1503,6 +1505,7 @@ impl<'a> SyncEngine<'a> {
                 size: hashed.size,
                 mtime: Some(mtime),
                 root: self.cfg.id.clone(),
+                job_id: super::sync_transfer_job_id(&self.cfg.id, conflict_path),
             })
             .await?;
         let ent = self.state.entry(conflict_path);
@@ -1538,6 +1541,7 @@ impl<'a> SyncEngine<'a> {
                 size: lf.size,
                 mtime: Some(lf.mtime),
                 root: self.cfg.id.clone(),
+                job_id: super::sync_transfer_job_id(&self.cfg.id, conflict_path),
             })
             .await?;
         let local_copy = self
