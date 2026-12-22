@@ -212,6 +212,7 @@ impl Desktop {
     fn open() -> Result<Self, String> {
         let root = dirs::data_dir().ok_or("no data directory")?.join("Tessera");
         fs::create_dir_all(root.join("cache")).map_err(ui_err)?;
+        tessera_model::init_log(&root);
         let db = Arc::new(Database::open(&root.join("library.db")).map_err(ui_err)?);
         let sync = SyncSupervisor::new(Arc::clone(&db), machine_name());
         let drive = Arc::new(DriveSupervisor::new(root.clone()));
@@ -1797,6 +1798,13 @@ async fn save_diagnostics(app: AppHandle) -> Result<String, String> {
         text.push('\n');
         text.push_str(&sign_in);
     }
+    let log = tessera_model::read_log_text();
+    if !log.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&log);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -1890,7 +1898,7 @@ fn sync_pause(state: State<Desktop>, id: String, paused: bool) -> Result<(), Str
 
 #[tauri::command]
 async fn sync_now(state: State<'_, Desktop>, id: Option<String>) -> Result<(), String> {
-    state.sync.sync_now(id.as_deref()).await
+    state.sync.sync_now_from_user(id.as_deref()).await
 }
 
 #[tauri::command]

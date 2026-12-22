@@ -112,6 +112,8 @@ struct MemInner {
     blocked: bool,
     seq: u64,
     events: Vec<SyncEvent>,
+    fail_list: bool,
+    fail_download: bool,
 }
 
 #[cfg(test)]
@@ -131,12 +133,22 @@ impl MemSyncStore {
                 blocked: false,
                 seq: 0,
                 events: Vec::new(),
+                fail_list: false,
+                fail_download: false,
             }),
         }
     }
 
     pub fn set_blocked(&self, blocked: bool) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).blocked = blocked;
+    }
+
+    pub fn set_fail_list(&self, fail: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).fail_list = fail;
+    }
+
+    pub fn set_fail_download(&self, fail: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).fail_download = fail;
     }
 
     pub fn put(&self, remote_path: &str, content: &str, machine: &str, mtime: DateTime<Utc>) -> PathInfo {
@@ -254,6 +266,9 @@ impl SyncStore for MemSyncStore {
             std::fs::create_dir_all(parent).map_err(|e| SyncStoreError::Message(e.to_string()))?;
         }
         std::fs::write(dest, &obj.content).map_err(|e| SyncStoreError::Message(e.to_string()))?;
+        if inner.fail_download {
+            return Err(SyncStoreError::Message("download failed".into()));
+        }
         if let Some(mtime) = info.mtime {
             let sys = std::time::SystemTime::from(mtime);
             let _ = std::fs::OpenOptions::new()
@@ -286,6 +301,11 @@ impl SyncStore for MemSyncStore {
 
     async fn live_paths(&self) -> Result<HashMap<String, PathInfo>, SyncStoreError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.fail_list {
+            return Err(SyncStoreError::Message(
+                "connection refused while listing files".into(),
+            ));
+        }
         let mut out = HashMap::new();
         for (path, id) in &inner.by_path {
             if let Some(obj) = inner.objects.get(id) {
@@ -536,11 +556,12 @@ impl SyncStore for LiveSyncStore {
             if row.kind != crate::catalog::ObjectKind::File {
                 continue;
             }
+            let path = super::paths::remote_slash(&row.remote_path);
             out.insert(
-                row.remote_path.clone(),
+                path.clone(),
                 PathInfo {
                     object_id: row.object_id,
-                    path: row.remote_path,
+                    path,
                     sha256: row.sha256,
                     size: row.size,
                     mtime: row.mtime.as_deref().and_then(parse_time),
@@ -628,7 +649,7 @@ fn event_from_record(row: crate::catalog::ObjectRecord, deleted: bool) -> SyncEv
         updated_at: parse_time(&row.remote_updated),
         info: Some(PathInfo {
             object_id: row.object_id,
-            path: row.remote_path,
+            path: super::paths::remote_slash(&row.remote_path),
             sha256: row.sha256,
             size: row.size,
             mtime: row.mtime.as_deref().and_then(parse_time),

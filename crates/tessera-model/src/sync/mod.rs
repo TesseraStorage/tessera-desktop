@@ -5,7 +5,7 @@
 
 mod engine;
 mod ignore;
-mod paths;
+pub(crate) mod paths;
 mod persist;
 mod scenarios;
 mod state;

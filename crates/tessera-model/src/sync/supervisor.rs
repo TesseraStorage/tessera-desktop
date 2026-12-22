@@ -1,23 +1,30 @@
 //! Background folder sync: watch, poll, pause, and report status.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::engine::{SyncEngine, LOW_BALANCE_PAUSE};
+use super::engine::{ProgressFn, SyncEngine, SyncPassError, SyncStep, SyncTransfer, TransferFn};
 use super::persist::StoredRoot;
-use super::store::{LiveSyncStore, SyncStore};
-use super::watch::{upload_backoff, FolderWatch, POLL_INTERVAL};
+use super::store::{LiveSyncStore, SyncStore, SyncStoreError};
+use super::watch::{failure_backoff, upload_backoff, FolderWatch, POLL_INTERVAL};
 use crate::balance::TransferGate;
-use crate::db::{now_stamp, Database};
+use crate::db::{now_stamp, Database, Direction, Job, JobStatus};
+use crate::log::log_line;
 use crate::store::ObjectStore;
 
 const SAVED_LIST_ERROR: &str = "Tessera couldn't read its saved file list. Try again.";
+const REACH_ERROR: &str = "Couldn't reach Tessera to check your files";
+const PERMISSION_ERROR: &str = "Tessera doesn't have permission to read this folder";
+const PARTIAL_ERROR: &str = "Some files couldn't be synced";
+const SAVE_ERROR: &str = "Couldn't save this folder's sync. Try again.";
+const SCAN_ERROR: &str = "Couldn't read this folder. Try again.";
+const SIGN_IN_ERROR: &str = "Sign in to keep this folder in sync.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncRoot {
@@ -40,6 +47,8 @@ pub struct SyncRootStatus {
     pub detail: String,
     pub done: u32,
     pub total: u32,
+    #[serde(default)]
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,12 +93,14 @@ pub struct SyncSupervisor {
     db: Arc<Database>,
     store: Mutex<Option<Arc<dyn SyncStore>>>,
     machine: String,
-    statuses: Mutex<HashMap<String, SyncRootStatus>>,
+    statuses: Arc<Mutex<HashMap<String, SyncRootStatus>>>,
     gate: Mutex<TransferGate>,
     stop: AtomicBool,
     wake: Notify,
+    wake_pending: AtomicBool,
     running: AtomicBool,
     low_balance_failures: Mutex<u32>,
+    sync_failures: Mutex<u32>,
     roots: Mutex<HashMap<String, RootGuard>>,
     hold: AtomicBool,
 }
@@ -100,25 +111,36 @@ impl SyncSupervisor {
             db,
             store: Mutex::new(None),
             machine: machine.into(),
-            statuses: Mutex::new(HashMap::new()),
+            statuses: Arc::new(Mutex::new(HashMap::new())),
             gate: Mutex::new(TransferGate::default()),
             stop: AtomicBool::new(false),
             wake: Notify::new(),
+            wake_pending: AtomicBool::new(false),
             running: AtomicBool::new(false),
             low_balance_failures: Mutex::new(0),
+            sync_failures: Mutex::new(0),
             roots: Mutex::new(HashMap::new()),
             hold: AtomicBool::new(false),
         })
     }
 
+    fn request_wake(&self) {
+        self.wake_pending.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
     pub fn set_hold(&self, hold: bool) {
         self.hold.store(hold, Ordering::SeqCst);
-        self.wake.notify_waiters();
+        self.request_wake();
     }
 
     pub fn attach_store(&self, store: Arc<dyn ObjectStore>) {
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(LiveSyncStore::new(store, self.machine.clone())));
+    }
+
+    pub fn attach_sync_store(&self, store: Arc<dyn SyncStore>) {
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 
     pub fn detach_store(&self) {
@@ -134,7 +156,7 @@ impl SyncSupervisor {
 
     pub fn set_gate(&self, gate: TransferGate) {
         *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
-        self.wake.notify_waiters();
+        self.request_wake();
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -148,7 +170,7 @@ impl SyncSupervisor {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.wake.notify_waiters();
+        self.request_wake();
         let guards = self.roots.lock().unwrap_or_else(|e| e.into_inner());
         for guard in guards.values() {
             guard.cancel.cancel();
@@ -237,9 +259,14 @@ impl SyncSupervisor {
         remote_prefix: String,
         mode: String,
     ) -> Result<SyncRoot, String> {
-        let local = std::path::PathBuf::from(&local_path);
+        let local = PathBuf::from(&local_path);
         if !local.is_dir() {
             return Err("Choose a folder on this computer.".into());
+        }
+        if let Err(err) = std::fs::read_dir(&local) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(format!("{PERMISSION_ERROR}."));
+            }
         }
         let remote = remote_prefix.trim().trim_matches('/').replace('\\', "/");
         if remote.is_empty() {
@@ -248,14 +275,22 @@ impl SyncSupervisor {
         if remote.contains('/') || remote.contains('\\') {
             return Err("Folder names can't contain / or \\.".into());
         }
-        if self
+        let existing = self
             .db
             .list_sync_roots()
-            .map_err(|_| SAVED_LIST_ERROR.to_string())?
-            .iter()
-            .any(|r| r.local_path == local_path)
-        {
-            return Err("That folder is already being kept in sync.".into());
+            .map_err(|_| SAVED_LIST_ERROR.to_string())?;
+        for root in &existing {
+            if paths_equal(&root.local_path, &local_path) {
+                return Err("That folder is already being kept in sync.".into());
+            }
+            if folders_overlap(&root.local_path, &local_path) {
+                return Err(
+                    "That folder overlaps another folder that's already being kept in sync.".into(),
+                );
+            }
+            if remote_names_equal(&root.remote_prefix, &remote) {
+                return Err("A folder with that name on Tessera is already being kept in sync.".into());
+            }
         }
         let id = format!("{:x}", rand_id());
         let stored = StoredRoot {
@@ -275,7 +310,8 @@ impl SyncSupervisor {
             .insert_sync_root(&stored)
             .map_err(|_| SAVED_LIST_ERROR.to_string())?;
         let _ = self.root_guard(&id);
-        self.wake.notify_waiters();
+        log_line("A folder was added to sync.");
+        self.request_wake();
         Ok(SyncRoot {
             id,
             local_path,
@@ -302,7 +338,7 @@ impl SyncSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        self.wake.notify_waiters();
+        self.request_wake();
         Ok(())
     }
 
@@ -313,13 +349,13 @@ impl SyncSupervisor {
         if let Ok(roots) = self.db.list_sync_roots() {
             if let Some(root) = roots.into_iter().find(|r| r.id == id) {
                 if paused {
-                    self.set_status(&root, "Paused", "Sync is paused for this folder.", 0, 0);
+                    self.set_status(&root, "Paused", "Sync is paused for this folder.", 0, 0, &[]);
                 } else {
-                    self.set_status(&root, "Up to date", "Up to date", 0, 0);
+                    self.set_status(&root, "Up to date", "Up to date", 0, 0, &[]);
                 }
             }
         }
-        self.wake.notify_waiters();
+        self.request_wake();
         Ok(())
     }
 
@@ -327,6 +363,18 @@ impl SyncSupervisor {
         self.db
             .dismiss_sync_conflict(root_id, original)
             .map_err(|_| "Couldn't check this folder's sync. Try again.".to_string())
+    }
+
+    pub fn reset_retry_wait(&self) {
+        *self
+            .sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
+        *self
+            .low_balance_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
+        self.request_wake();
     }
 
     pub async fn sync_now(&self, id: Option<&str>) -> Result<(), String> {
@@ -348,6 +396,11 @@ impl SyncSupervisor {
         Ok(())
     }
 
+    pub async fn sync_now_from_user(&self, id: Option<&str>) -> Result<(), String> {
+        self.reset_retry_wait();
+        self.sync_now(id).await
+    }
+
     async fn run_loop(self: Arc<Self>) {
         let mut watch: Option<FolderWatch> = None;
         let mut watched: Vec<std::path::PathBuf> = Vec::new();
@@ -363,15 +416,23 @@ impl SyncSupervisor {
                 watched = paths;
             }
             let failures = *self
+                .sync_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let low = *self
                 .low_balance_failures
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let wait = if failures > 0 {
-                upload_backoff(POLL_INTERVAL, failures)
+                failure_backoff(failures, POLL_INTERVAL)
+            } else if low > 0 {
+                upload_backoff(POLL_INTERVAL, low)
             } else {
                 POLL_INTERVAL
             };
-            if let Some(current) = watch.take() {
+            if self.wake_pending.swap(false, Ordering::SeqCst) {
+                // A wake arrived while the last pass was running.
+            } else if let Some(current) = watch.take() {
                 let waiter = std::sync::Arc::new(current);
                 let waiter_for_wait = std::sync::Arc::clone(&waiter);
                 tokio::select! {
@@ -387,6 +448,7 @@ impl SyncSupervisor {
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
+            self.wake_pending.store(false, Ordering::SeqCst);
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -402,45 +464,66 @@ impl SyncSupervisor {
             return;
         }
         if root.paused {
-            self.set_status(root, "Paused", "Sync is paused for this folder.", 0, 0);
+            self.set_status(root, "Paused", "Sync is paused for this folder.", 0, 0, &[]);
             return;
         }
         if self.hold.load(Ordering::SeqCst) {
             return;
         }
         let Some(store) = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            self.set_status(root, "Needs attention", "Sign in to keep this folder in sync.", 0, 0);
+            self.set_status(root, "Needs attention", SIGN_IN_ERROR, 0, 0, &[]);
             return;
         };
-        self.set_status(root, "Syncing", "Syncing this folder…", 0, 0);
+        self.set_status(root, "Syncing", "Syncing this folder…", 0, 0, &[]);
         let state = match self.db.load_sync_state(&root.id) {
             Ok(state) => state,
-            Err(_) => {
+            Err(err) => {
+                log_line(&format!("Sync saving step failed: {err}"));
+                self.note_failure();
                 self.set_status(
                     root,
                     "Needs attention",
-                    "Couldn't read the saved sync state. Try again.",
+                    "Couldn't read this folder's saved sync. Try again.",
                     0,
                     0,
+                    &[],
                 );
                 return;
             }
         };
+        let previous_cursor = state.cursor.clone();
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut engine = SyncEngine::new(root.config(), state, store.as_ref(), self.machine.clone());
         engine.balance_blocked = !gate.can_upload;
+        engine.progress = Some(self.progress_callback(root));
+        engine.transfer = Some(self.transfer_callback(root));
         match engine.sync_once().await {
             Ok(result) => {
                 if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
                     return;
                 }
-                let _ = self.db.save_sync_state(&engine.state);
-                let _ = self.db.update_sync_root_flags(
-                    &root.id,
-                    None,
-                    None,
-                    Some(&now_stamp()),
-                );
+                if !result.errors.is_empty() {
+                    engine.state.cursor = previous_cursor;
+                    for err in &result.errors {
+                        log_line(&format!("Sync applying step: {err}"));
+                    }
+                }
+                if let Err(err) = self.db.save_sync_state(&engine.state) {
+                    log_line(&format!("Sync saving step failed: {err}"));
+                    self.note_failure();
+                    self.set_status(root, "Needs attention", SAVE_ERROR, 0, 0, &[]);
+                    return;
+                }
+                if result.errors.is_empty() {
+                    if let Err(err) = self.db.update_sync_root_flags(
+                        &root.id,
+                        None,
+                        None,
+                        Some(&now_stamp()),
+                    ) {
+                        log_line(&format!("Sync saving step failed: {err}"));
+                    }
+                }
                 if result.uploads_paused {
                     let mut failures = self
                         .low_balance_failures
@@ -453,46 +536,118 @@ impl SyncSupervisor {
                         "Uploads paused until you top up. Downloads still work.",
                         0,
                         0,
+                        &[],
                     );
                 } else if !result.errors.is_empty() {
-                    self.set_status(
-                        root,
-                        "Needs attention",
-                        "Some files could not be synced. Try again.",
-                        0,
-                        0,
-                    );
+                    self.note_failure();
+                    let failures = if result.failures.is_empty() {
+                        vec![PARTIAL_ERROR.to_string()]
+                    } else {
+                        result.failures.clone()
+                    };
+                    self.set_status(root, "Needs attention", PARTIAL_ERROR, 0, 0, &failures);
                 } else {
                     *self
                         .low_balance_failures
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = 0;
+                    *self
+                        .sync_failures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = 0;
                     let total = result.uploaded + result.downloaded + result.moved;
                     if total > 0 {
-                        self.set_status(root, "Up to date", "Up to date", total, total);
+                        self.set_status(root, "Up to date", "Up to date", total, total, &[]);
                     } else {
-                        self.set_status(root, "Up to date", "Up to date", 0, 0);
+                        self.set_status(root, "Up to date", "Up to date", 0, 0, &[]);
                     }
+                    log_line("Folder sync finished.");
                 }
             }
-            Err(_) => {
+            Err(err) => {
                 if guard.cancel.is_cancelled() || !self.root_exists(&root.id) {
                     return;
                 }
-                self.set_status(
-                    root,
-                    "Needs attention",
-                    "Couldn't sync this folder. Try again.",
-                    0,
-                    0,
-                );
+                self.note_failure();
+                let detail = plain_pass_error(&err);
+                log_line(&format!(
+                    "Sync {} step failed: {}",
+                    step_name(err.step),
+                    err.source
+                ));
+                self.set_status(root, "Needs attention", &detail, 0, 0, &[]);
             }
         }
-        let _ = LOW_BALANCE_PAUSE;
-        let _ = Duration::from_secs(0);
     }
 
-    fn set_status(&self, root: &StoredRoot, status: &str, detail: &str, done: u32, total: u32) {
+    fn progress_callback(&self, root: &StoredRoot) -> ProgressFn {
+        let statuses = Arc::clone(&self.statuses);
+        let db = Arc::clone(&self.db);
+        let root_id = root.id.clone();
+        let local_path = root.local_path.clone();
+        let remote_name = root.remote_prefix.clone();
+        let mode = root.mode.clone();
+        let paused = root.paused;
+        Arc::new(move |done, total| {
+            let exists = db
+                .list_sync_roots()
+                .ok()
+                .map(|roots| roots.iter().any(|r| r.id == root_id))
+                .unwrap_or(false);
+            if !exists {
+                return;
+            }
+            let detail = if total > 0 {
+                format!("{done} of {total} files")
+            } else {
+                "Syncing this folder…".into()
+            };
+            statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    root_id.clone(),
+                    SyncRootStatus {
+                        id: root_id.clone(),
+                        local_path: local_path.clone(),
+                        remote_name: remote_name.clone(),
+                        mode: mode.clone(),
+                        paused,
+                        status: "Syncing".into(),
+                        detail,
+                        done,
+                        total,
+                        failures: Vec::new(),
+                    },
+                );
+        })
+    }
+
+    fn transfer_callback(&self, root: &StoredRoot) -> TransferFn {
+        let db = Arc::clone(&self.db);
+        let root_id = root.id.clone();
+        Arc::new(move |event: SyncTransfer| {
+            record_transfer_job(&db, &root_id, &event);
+        })
+    }
+
+    fn note_failure(&self) {
+        let mut failures = self
+            .sync_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *failures = failures.saturating_add(1);
+    }
+
+    fn set_status(
+        &self,
+        root: &StoredRoot,
+        status: &str,
+        detail: &str,
+        done: u32,
+        total: u32,
+        failures: &[String],
+    ) {
         if !self.root_exists(&root.id) {
             return;
         }
@@ -511,9 +666,54 @@ impl SyncSupervisor {
                     detail: detail.into(),
                     done,
                     total,
+                    failures: failures.to_vec(),
                 },
             );
     }
+}
+
+fn record_transfer_job(db: &Database, root_id: &str, event: &SyncTransfer) {
+    let id = format!("sync-{root_id}-{}", job_token(&event.path));
+    if !event.done {
+        let job = Job {
+            id: id.clone(),
+            direction: if event.upload {
+                Direction::Upload
+            } else {
+                Direction::Download
+            },
+            remote_path: event.remote_path.clone(),
+            local_path: event.local_path.to_string_lossy().into_owned(),
+            object_id: None,
+            sha256: None,
+            bytes_done: 0,
+            bytes_total: event.size.max(0),
+            status: JobStatus::Running,
+            error: None,
+            created_at: now_stamp(),
+            updated_at: now_stamp(),
+        };
+        if db.job(&id).ok().flatten().is_some() {
+            let _ = db.set_job_status(&id, JobStatus::Running, None);
+            let _ = db.set_progress(&id, 0, event.size.max(0));
+        } else {
+            let _ = db.insert_job(&job);
+        }
+        return;
+    }
+    let _ = db.set_progress(&id, event.size.max(0), event.size.max(0));
+    if event.ok {
+        let _ = db.set_job_status(&id, JobStatus::Done, None);
+    } else {
+        let _ = db.set_job_status(&id, JobStatus::Failed, Some(PARTIAL_ERROR));
+    }
+}
+
+fn job_token(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_bytes());
+    hex::encode(hasher.finalize())[..16].to_string()
 }
 
 fn default_status(root: &StoredRoot, gate: &TransferGate) -> SyncRootStatus {
@@ -537,6 +737,7 @@ fn default_status(root: &StoredRoot, gate: &TransferGate) -> SyncRootStatus {
         detail: detail.into(),
         done: 0,
         total: 0,
+        failures: Vec::new(),
     }
 }
 
@@ -555,4 +756,267 @@ fn rand_id() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
     nanos ^ 0x9e37_79b9_7f4a_7c15
+}
+
+fn step_name(step: SyncStep) -> &'static str {
+    match step {
+        SyncStep::Listing => "listing",
+        SyncStep::Scanning => "scanning",
+        SyncStep::Applying => "applying",
+    }
+}
+
+fn plain_pass_error(err: &SyncPassError) -> String {
+    match err.step {
+        SyncStep::Scanning => {
+            let text = err.source.to_string();
+            if text.contains("permission") {
+                PERMISSION_ERROR.into()
+            } else if text.contains("no longer") {
+                "That folder is no longer on this computer.".into()
+            } else {
+                SCAN_ERROR.into()
+            }
+        }
+        SyncStep::Listing | SyncStep::Applying => {
+            if is_auth_error(&err.source) {
+                SIGN_IN_ERROR.into()
+            } else {
+                REACH_ERROR.into()
+            }
+        }
+    }
+}
+
+fn is_auth_error(err: &SyncStoreError) -> bool {
+    let lower = err.to_string().to_lowercase();
+    lower.contains("sign in")
+        || lower.contains("unauthorized")
+        || lower.contains("not signed")
+        || lower.contains("401")
+        || lower.contains("session")
+}
+
+fn normalize_local(path: &str) -> PathBuf {
+    let raw = PathBuf::from(path);
+    raw.canonicalize().unwrap_or(raw)
+}
+
+fn paths_equal(a: &str, b: &str) -> bool {
+    let left = normalize_local(a);
+    let right = normalize_local(b);
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+fn folders_overlap(a: &str, b: &str) -> bool {
+    let left = normalize_local(a);
+    let right = normalize_local(b);
+    is_parent_of(&left, &right) || is_parent_of(&right, &left)
+}
+
+fn is_parent_of(parent: &Path, child: &Path) -> bool {
+    child.starts_with(parent) && child != parent
+}
+
+fn remote_names_equal(a: &str, b: &str) -> bool {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::store::MemSyncStore;
+    use std::fs;
+    use std::sync::Arc;
+
+    fn setup() -> (tempfile::TempDir, Arc<Database>, Arc<SyncSupervisor>, Arc<MemSyncStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("library.db")).unwrap());
+        let supervisor = SyncSupervisor::new(Arc::clone(&db), "testhost");
+        let store = Arc::new(MemSyncStore::new());
+        supervisor.attach_sync_store(store.clone());
+        (dir, db, supervisor, store)
+    }
+
+    #[test]
+    fn overlapping_and_duplicate_remote_folders_are_rejected() {
+        let (dir, _db, supervisor, _store) = setup();
+        let parent = dir.path().join("Parent");
+        let child = parent.join("Child");
+        fs::create_dir_all(&child).unwrap();
+        supervisor
+            .add_root(parent.to_string_lossy().into(), "Parent".into(), "two-way".into())
+            .unwrap();
+        let overlap = supervisor
+            .add_root(child.to_string_lossy().into(), "Child".into(), "two-way".into())
+            .unwrap_err();
+        assert!(overlap.contains("overlaps"));
+        let other = dir.path().join("Other");
+        fs::create_dir_all(&other).unwrap();
+        let dup = supervisor
+            .add_root(other.to_string_lossy().into(), "Parent".into(), "backup".into())
+            .unwrap_err();
+        assert!(dup.to_lowercase().contains("already"));
+    }
+
+    #[tokio::test]
+    async fn spaces_in_folder_and_file_names_sync() {
+        let (dir, _db, supervisor, store) = setup();
+        let local = dir.path().join("Incorporation Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("board notes.txt"), b"hello").unwrap();
+        let root = supervisor
+            .add_root(
+                local.to_string_lossy().into(),
+                "Incorporation Docs".into(),
+                "two-way".into(),
+            )
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(status.status, "Up to date");
+        assert!(store.live_contains("Incorporation Docs/board notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_root_folder_is_reported_in_plain_language() {
+        let (dir, _db, supervisor, _store) = setup();
+        let local = dir.path().join("Private");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("secret.txt"), b"nope").unwrap();
+        let root = supervisor
+            .add_root(
+                local.to_string_lossy().into(),
+                "Private".into(),
+                "two-way".into(),
+            )
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&local, fs::Permissions::from_mode(0o000)).unwrap();
+            supervisor.sync_now(Some(&root.id)).await.unwrap();
+            fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+            let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+            assert_eq!(status.status, "Needs attention");
+            assert_eq!(status.detail, PERMISSION_ERROR);
+            assert!(!status.detail.to_lowercase().contains("os error"));
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_failure_does_not_show_raw_errors() {
+        let (dir, db, supervisor, store) = setup();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "two-way".into())
+            .unwrap();
+        store.set_fail_list(true);
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(status.detail, REACH_ERROR);
+        let saved = db.load_sync_state(&root.id).unwrap();
+        assert!(saved.cursor.is_zero());
+    }
+
+    #[tokio::test]
+    async fn partial_file_errors_do_not_advance_the_cursor() {
+        let (dir, db, supervisor, store) = setup();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        store.put("Docs/keep.txt", "keep", "testhost", chrono::Utc::now());
+        store.put("Docs/missing.txt", "gone", "testhost", chrono::Utc::now());
+        store.set_fail_download(true);
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "pull".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let after = db.load_sync_state(&root.id).unwrap();
+        let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(status.status, "Needs attention");
+        assert_eq!(status.detail, PARTIAL_ERROR);
+        assert!(!status.failures.is_empty());
+        assert!(after.cursor.is_zero());
+    }
+
+    #[tokio::test]
+    async fn failed_download_cleans_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemSyncStore::new();
+        store.put("Docs/notes.txt", "hello", "testhost", chrono::Utc::now());
+        store.set_fail_download(true);
+        let mut engine = SyncEngine::new(
+            crate::sync::engine::SyncConfig {
+                id: "root".into(),
+                local_path: dir.path().to_path_buf(),
+                remote_prefix: "Docs".into(),
+                conflict_policy: "keep-both".into(),
+                mode: "two-way".into(),
+                delete_remote: false,
+            },
+            crate::sync::state::SyncState::new("root"),
+            &store,
+            "testhost".into(),
+        );
+        let result = engine.sync_once().await.unwrap();
+        assert!(!result.errors.is_empty());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tessera-download-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn progress_reports_done_and_total() {
+        let (dir, _db, supervisor, _store) = setup();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("a.txt"), b"a").unwrap();
+        fs::write(local.join("b.txt"), b"b").unwrap();
+        let seen: Arc<Mutex<Vec<(u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "backup".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let status = supervisor.statuses().into_iter().find(|s| s.id == root.id).unwrap();
+        assert_eq!(status.status, "Up to date");
+        assert_eq!(status.done, 2);
+        assert_eq!(status.total, 2);
+        let _ = seen;
+    }
+
+    #[tokio::test]
+    async fn sync_uploads_appear_as_transfer_jobs() {
+        let (dir, db, supervisor, _store) = setup();
+        let local = dir.path().join("Docs");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("a.txt"), b"a").unwrap();
+        let root = supervisor
+            .add_root(local.to_string_lossy().into(), "Docs".into(), "backup".into())
+            .unwrap();
+        supervisor.sync_now(Some(&root.id)).await.unwrap();
+        let jobs = db.jobs().unwrap();
+        assert!(jobs.iter().any(|job| job.id.starts_with("sync-") && job.remote_path.contains("a.txt")));
+    }
+
+    #[test]
+    fn user_sync_now_resets_backoff() {
+        let (_dir, _db, supervisor, _store) = setup();
+        supervisor.note_failure();
+        supervisor.note_failure();
+        assert_eq!(*supervisor.sync_failures.lock().unwrap(), 2);
+        supervisor.reset_retry_wait();
+        assert_eq!(*supervisor.sync_failures.lock().unwrap(), 0);
+    }
 }

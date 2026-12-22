@@ -11,7 +11,7 @@ let showFolder = false;
 let manyCount = 0;
 let funded = false;
 let savedSettings: Settings = { theme: "light", thumbnails: "remote", parallel: 3, details: true, keep_running: false, start_at_login: false };
-type SyncScene = "list" | "add" | "syncing" | "paused" | "conflicts" | "low-balance";
+type SyncScene = "list" | "add" | "syncing" | "paused" | "conflicts" | "low-balance" | "failed";
 let syncScene: SyncScene = "list";
 let syncFolders: SyncRootStatus[] = [
   { id: "docs", local_path: "Documents", remote_name: "Documents", mode: "two-way", paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },
@@ -529,7 +529,21 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       if (syncScene === "syncing") {
         return syncFolders.map((row, index) =>
           index === 0
-            ? { ...row, status: "Syncing", detail: "Syncing 3 of 12", done: 3, total: 12 }
+            ? { ...row, status: "Syncing", detail: "3 of 12 files", done: 3, total: 12 }
+            : row,
+        ) as T;
+      }
+      if (syncScene === "failed") {
+        return syncFolders.map((row, index) =>
+          index === 0
+            ? {
+                ...row,
+                status: "Needs attention",
+                detail: "Some files couldn't be synced",
+                done: 0,
+                total: 0,
+                failures: ["notes.txt couldn't be synced", "photo.jpg couldn't be synced"],
+              }
             : row,
         ) as T;
       }
@@ -556,6 +570,17 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       const remote = String(args?.remotePrefix ?? "Folder");
       const mode = String(args?.mode ?? "two-way");
       const name = local.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? local;
+      const localKey = local.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      for (const row of syncFolders) {
+        const existing = row.local_path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        if (existing === localKey) throw new Error("That folder is already being kept in sync.");
+        if (localKey.startsWith(`${existing}/`) || existing.startsWith(`${localKey}/`)) {
+          throw new Error("That folder overlaps another folder that's already being kept in sync.");
+        }
+        if (row.remote_name.toLowerCase() === remote.trim().toLowerCase()) {
+          throw new Error("A folder with that name on Tessera is already being kept in sync.");
+        }
+      }
       syncFolders = [
         ...syncFolders,
         { id: `folder-${syncFolders.length + 1}`, local_path: name, remote_name: remote, mode, paused: false, status: "Up to date", detail: "Up to date", done: 0, total: 0 },

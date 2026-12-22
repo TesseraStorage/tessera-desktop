@@ -12,9 +12,22 @@ pub fn case_insensitive_fs() -> bool {
     cfg!(windows) || cfg!(target_os = "macos")
 }
 
+/// Remote object paths always use `/`, even if a client stored `\`.
+pub fn remote_slash(p: &str) -> String {
+    nfc_path(&p.replace('\\', "/"))
+}
+
+fn local_slash(p: &str) -> String {
+    if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.to_string()
+    }
+}
+
 /// Identity used when matching local and remote paths.
 pub fn path_key(p: &str) -> String {
-    let p = nfc_path(&p.replace('\\', "/"));
+    let p = nfc_path(&local_slash(p));
     if case_insensitive_fs() {
         p.to_lowercase()
     } else {
@@ -23,7 +36,7 @@ pub fn path_key(p: &str) -> String {
 }
 
 pub fn slash_rel(rel: &str) -> String {
-    let cleaned = rel.replace('\\', "/");
+    let cleaned = local_slash(rel);
     let mut parts = Vec::new();
     for part in cleaned.split('/') {
         if part.is_empty() || part == "." {
@@ -39,7 +52,7 @@ pub fn is_reserved_sync_name(name: &str) -> bool {
 }
 
 pub fn is_reserved_sync_path(rel: &str) -> bool {
-    let rel = nfc_path(&rel.replace('\\', "/"));
+    let rel = nfc_path(&local_slash(rel));
     let rel = rel.trim_matches('/');
     if rel.is_empty() {
         return false;
@@ -53,7 +66,7 @@ const WINDOWS_RESERVED: &[&str] = &[
 ];
 
 pub fn unsafe_path_reason(rel: &str) -> Option<&'static str> {
-    let rel = nfc_path(&rel.replace('\\', "/"));
+    let rel = nfc_path(&local_slash(rel));
     if rel.is_empty() {
         return Some("empty path");
     }
@@ -172,5 +185,16 @@ mod tests {
         );
         assert!(is_reserved_sync_path(".tessera-thumbs/cache.bin"));
         assert!(unsafe_path_reason("CON.txt").is_some());
+    }
+
+    #[test]
+    fn backslash_stays_in_unix_names_and_splits_windows_paths() {
+        if cfg!(windows) {
+            assert_eq!(slash_rel("Incorporation Docs\\notes.txt"), "Incorporation Docs/notes.txt");
+        } else {
+            assert_eq!(slash_rel("notes\\draft.txt"), "notes\\draft.txt");
+            assert_eq!(path_key("notes\\draft.txt"), "notes\\draft.txt");
+        }
+        assert_eq!(remote_slash("Incorporation Docs\\notes.txt"), "Incorporation Docs/notes.txt");
     }
 }
