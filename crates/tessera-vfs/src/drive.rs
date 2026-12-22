@@ -142,8 +142,12 @@ impl DriveSupervisor {
             vfs.set_writes_paused(true);
         }
         *self.needs_approval.lock() = false;
-        let mounted = match mount_native(Arc::clone(&vfs), &mountpoint, &self.root, &self.needs_approval)
-        {
+        let mounted = match mount_native(
+            Arc::clone(&vfs),
+            &mountpoint,
+            &self.root,
+            &self.needs_approval,
+        ) {
             Ok(mounted) => mounted,
             Err(err) => {
                 let _ = vfs.close();
@@ -239,6 +243,23 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub const DRIVE_MOUNT_USER_MESSAGE: &str =
+    "Tessera Drive couldn't appear in your file manager. Try again.";
+
+pub fn linux_mount_messages(detail: &str) -> (String, String) {
+    (
+        format!("Tessera Drive could not be mounted: {detail}"),
+        DRIVE_MOUNT_USER_MESSAGE.to_string(),
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_mount_failure(err: impl std::fmt::Display) -> VfsError {
+    let (log, user) = linux_mount_messages(&err.to_string());
+    eprintln!("{log}");
+    VfsError::Message(user)
+}
+
 fn mount_native(
     vfs: Arc<Vfs>,
     mountpoint: &Path,
@@ -249,11 +270,7 @@ fn mount_native(
     {
         crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
             .map(Mounted::Fuse)
-            .map_err(|_| {
-                VfsError::Message(
-                    "Tessera Drive couldn't appear in your file manager. Try again.".into(),
-                )
-            })
+            .map_err(linux_mount_failure)
     }
     #[cfg(windows)]
     {
@@ -268,9 +285,12 @@ fn mount_native(
     #[cfg(target_os = "macos")]
     {
         let socket = app_group_socket(_root);
-        let host = crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket).map_err(|_| {
-            VfsError::Message("Tessera Drive couldn't start on this computer. Try again.".into())
-        })?;
+        let host =
+            crate::macos::FileProviderHost::start(Arc::clone(&vfs), &socket).map_err(|_| {
+                VfsError::Message(
+                    "Tessera Drive couldn't start on this computer. Try again.".into(),
+                )
+            })?;
         if crate::macos::register_domain().is_err() {
             *_needs_approval.lock() = true;
         }
@@ -305,6 +325,41 @@ fn unmount_native(mounted: Mounted) {
         #[cfg(windows)]
         Mounted::Cloud(drive) => drive.disconnect(),
         #[cfg(target_os = "macos")]
-        Mounted::Provider(_) => {}
+        Mounted::Provider(_) => {
+            if let Err(err) = crate::macos::unregister_domain() {
+                eprintln!("File Provider domain could not be removed: {err}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_mount_error_is_logged_and_ui_stays_plain() {
+        let raw = "fusermount3: mount failed: Permission denied";
+        let (log, user) = linux_mount_messages(raw);
+        assert!(log.contains(raw), "log should keep the real mount error");
+        assert_eq!(user, DRIVE_MOUNT_USER_MESSAGE);
+        let lower = user.to_ascii_lowercase();
+        assert!(!lower.contains("fuse"));
+        assert!(!lower.contains("cfapi"));
+        assert!(!lower.contains("fileprovider"));
+        assert!(!user.contains("Permission denied"));
+        assert!(!user.contains(raw));
+    }
+
+    #[test]
+    fn linux_mount_failure_returns_plain_user_message() {
+        let err = linux_mount_failure("libfuse exploded");
+        match err {
+            VfsError::Message(text) => {
+                assert_eq!(text, DRIVE_MOUNT_USER_MESSAGE);
+                assert!(!text.to_ascii_lowercase().contains("fuse"));
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
     }
 }

@@ -13,6 +13,10 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::{OpenFlags, Vfs};
+use crate::macos_proto::{
+    base64_encode, decode_write_payload, fail_reply, interpret_registration, registration_result,
+    RegisterDecision,
+};
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -157,7 +161,7 @@ fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
                 ),
                 data_b64: None,
             },
-            Err(_) => fail(),
+            Err(err) => fail_detail("readdir", &err.to_string()),
         },
         "read" => match vfs.read_file(&path) {
             Ok(data) => Reply {
@@ -166,32 +170,31 @@ fn dispatch(vfs: &Arc<Vfs>, req: Request) -> Reply {
                 entries: None,
                 data_b64: Some(base64_encode(&data)),
             },
-            Err(_) => fail(),
+            Err(err) => fail_detail("read", &err.to_string()),
         },
         "write" => {
-            let data = req
-                .data_b64
-                .as_deref()
-                .and_then(base64_decode)
-                .unwrap_or_default();
+            let data = match decode_write_payload(req.data_b64.as_deref()) {
+                Ok(data) => data,
+                Err(err) => return fail_detail("write", &err),
+            };
             match vfs.write_file(&path, &data) {
                 Ok(()) => ok(),
-                Err(_) => fail(),
+                Err(err) => fail_detail("write", &err.to_string()),
             }
         }
         "mkdir" => match vfs.mkdir(&path) {
             Ok(()) => ok(),
-            Err(_) => fail(),
+            Err(err) => fail_detail("mkdir", &err.to_string()),
         },
         "remove" => match vfs.remove(&path) {
             Ok(()) => ok(),
-            Err(_) => fail(),
+            Err(err) => fail_detail("remove", &err.to_string()),
         },
         "rename" => match vfs.rename(&path, req.dest.as_deref().unwrap_or("")) {
             Ok(()) => ok(),
-            Err(_) => fail(),
+            Err(err) => fail_detail("rename", &err.to_string()),
         },
-        _ => fail(),
+        other => fail_detail(other, "unsupported drive request"),
     }
 }
 
@@ -204,92 +207,84 @@ fn ok() -> Reply {
     }
 }
 
-fn fail() -> Reply {
+fn fail_detail(op: &str, detail: &str) -> Reply {
+    let reply = fail_reply(detail);
+    eprintln!(
+        "File Provider {op} failed: {}",
+        reply.error.as_deref().unwrap_or(detail)
+    );
     Reply {
-        ok: false,
-        error: Some("unavailable".into()),
+        ok: reply.ok,
+        error: reply.error,
         entries: None,
         data_b64: None,
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let a = chunk[0] as u32;
-        let b = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let c = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (a << 16) | (b << 8) | c;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(T[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(T[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=' && !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        for (i, b) in chunk.iter().enumerate() {
-            n |= (val(*b)? as u32) << (18 - 6 * i);
-        }
-        out.push(((n >> 16) & 255) as u8);
-        if chunk.len() > 2 {
-            out.push(((n >> 8) & 255) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push((n & 255) as u8);
-        }
-    }
-    Some(out)
+fn helper_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tessera-register-domain")))
 }
 
 /// Register the File Provider domain with the system. Unsigned CI builds
 /// cannot add a domain; the caller shows a plain-language note instead.
 pub fn register_domain() -> Result<(), String> {
-    let helper = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("tessera-register-domain")));
-    if let Some(helper) = helper {
-        if helper.exists() {
-            let status = std::process::Command::new(&helper).status();
-            return match status {
-                Ok(out) if out.success() => Ok(()),
-                _ => Err("needs-approval".into()),
+    run_domain_helper(false)
+}
+
+/// Remove the File Provider domain when Drive is turned off.
+pub fn unregister_domain() -> Result<(), String> {
+    run_domain_helper(true)
+}
+
+fn run_domain_helper(remove: bool) -> Result<(), String> {
+    let helper = helper_path();
+    let helper_present = helper.as_ref().is_some_and(|path| path.exists());
+    let mut helper_ok = None;
+    if helper_present {
+        if let Some(helper) = helper.as_ref() {
+            let mut command = std::process::Command::new(helper);
+            if remove {
+                command.arg("remove");
+            }
+            helper_ok = Some(command.status().map(|out| out.success()).unwrap_or(false));
+        }
+        if remove {
+            return if helper_ok == Some(true) {
+                Ok(())
+            } else {
+                Err("needs-approval".into())
             };
         }
+        return registration_result(interpret_registration(true, helper_ok, false, ""));
+    }
+    if remove {
+        return Ok(());
     }
     let status = std::process::Command::new("pluginkit")
-        .args(["-m", "-i", "storage.tessera.desktop.fileprovider"])
+        .args(["-m", "-i", crate::macos_proto::FILE_PROVIDER_BUNDLE_ID])
         .output();
     match status {
-        Ok(out) if out.status.success() => {
-            // Presence of the plugin is not the same as adding the domain.
-            Err("needs-approval".into())
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                eprintln!(
+                    "File Provider registration helper is missing and pluginkit failed: {stderr}"
+                );
+            }
+            registration_result(interpret_registration(
+                false,
+                None,
+                out.status.success(),
+                &stdout,
+            ))
         }
-        _ => Err("needs-approval".into()),
+        Err(err) => {
+            eprintln!("File Provider registration could not query pluginkit: {err}");
+            registration_result(RegisterDecision::NeedsApproval)
+        }
     }
 }
 

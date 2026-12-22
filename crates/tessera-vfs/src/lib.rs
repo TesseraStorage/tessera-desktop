@@ -9,8 +9,10 @@ mod catalog;
 mod drive;
 mod error;
 mod fs;
+pub mod macos_proto;
 mod path;
 mod store;
+pub mod windows_proto;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -29,11 +31,11 @@ mod windows;
 
 pub use cache::DiskCache;
 pub use catalog::CatalogStore;
-pub use drive::{DrivePhase, DriveStatus, DriveSupervisor};
-pub use error::{Result, VfsError};
-pub use fs::{
-    Handle, Info, OpenFlags, Options, Status, Vfs, DEFAULT_CACHE_SIZE, DEFAULT_DEBOUNCE,
+pub use drive::{
+    linux_mount_messages, DrivePhase, DriveStatus, DriveSupervisor, DRIVE_MOUNT_USER_MESSAGE,
 };
+pub use error::{Result, VfsError};
+pub use fs::{Handle, Info, OpenFlags, Options, Status, Vfs, DEFAULT_CACHE_SIZE, DEFAULT_DEBOUNCE};
 pub use path::{conflict_name, is_junk, is_reserved};
 pub use store::{MemStore, VfsObject, VfsStore};
 

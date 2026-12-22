@@ -107,6 +107,12 @@ jobs:
         run: bash scripts/build-file-provider.sh
       - name: Build
         run: ./ui/node_modules/.bin/tauri build --bundles app
+      - name: Drive bundle layout
+        run: |
+          app=$(echo target/release/bundle/macos/*.app)
+          test -d "$app/Contents/PlugIns/TesseraFileProvider.appex"
+          test -x "$app/Contents/PlugIns/TesseraFileProvider.appex/Contents/MacOS/TesseraFileProvider"
+          test -x "$app/Contents/MacOS/tessera-register-domain"
       - name: Launch smoke test
         run: ./target/release/tessera-desktop --self-test
 
@@ -181,6 +187,9 @@ jobs:
         run: npm ci
       - name: ffmpeg sidecar
         run: python3 scripts/fetch-ffmpeg.py
+      - name: File Provider extension
+        if: runner.os == 'macOS'
+        run: bash scripts/build-file-provider.sh
       - name: Import Apple certificate
         if: runner.os == 'macOS'
         env:
@@ -238,6 +247,11 @@ jobs:
             mount=$(hdiutil attach -nobrowse -readonly "$dmg" | sed -n 's/.*\(\/Volumes\/.*\)/\1/p' | tail -1)
             echo "mount $mount"
             trap 'hdiutil detach "$mount" >/dev/null || true' EXIT
+            app=$(find "$mount" -name '*.app' -type d | head -1)
+            test -n "$app"
+            test -d "$app/Contents/PlugIns/TesseraFileProvider.appex"
+            test -x "$app/Contents/PlugIns/TesseraFileProvider.appex/Contents/MacOS/TesseraFileProvider"
+            test -x "$app/Contents/MacOS/tessera-register-domain"
             sidecar=""
             while IFS= read -r candidate; do
               base=$(basename "$candidate")
