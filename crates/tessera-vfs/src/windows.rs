@@ -222,8 +222,8 @@ fn spawn_placeholder_refresh(
     })
 }
 
-fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
-    fn walk(vfs: &Vfs, mountpoint: &Path, rel: &str) -> Result<(), String> {
+fn populate_placeholders(vfs: &Arc<Vfs>, mountpoint: &Path) -> Result<(), String> {
+    fn walk(vfs: &Arc<Vfs>, mountpoint: &Path, rel: &str) -> Result<(), String> {
         let entries = vfs.readdir(rel).map_err(|e| e.to_string())?;
         let base = if rel.is_empty() {
             mountpoint.to_path_buf()
@@ -260,7 +260,7 @@ fn populate_placeholders(vfs: &Vfs, mountpoint: &Path) -> Result<(), String> {
 }
 
 fn reconcile_directory(
-    vfs: &Vfs,
+    vfs: &Arc<Vfs>,
     base: &Path,
     rel: &str,
     remote: &[PlaceholderSpec],

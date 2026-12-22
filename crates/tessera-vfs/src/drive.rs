@@ -369,6 +369,8 @@ fn mount_native(
     _root: &Path,
     _needs_approval: &Mutex<bool>,
 ) -> Result<Mounted> {
+    #[cfg(target_os = "macos")]
+    let _ = mountpoint;
     #[cfg(target_os = "linux")]
     {
         crate::linux::FuseSession::mount(Arc::clone(&vfs), mountpoint)
@@ -397,6 +399,7 @@ fn mount_native(
         if crate::macos::register_domain().is_err() {
             *_needs_approval.lock() = true;
         }
+        crate::macos::signal_enumerator();
         Ok(Mounted::Provider(host))
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]

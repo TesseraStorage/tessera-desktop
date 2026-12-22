@@ -112,6 +112,7 @@ impl FileProviderHost {
         })
     }
 
+    #[allow(dead_code)]
     pub fn socket(&self) -> &Path {
         &self.socket
     }
@@ -180,12 +181,13 @@ fn handle_client(mut stream: UnixStream, vfs: Arc<Vfs>) -> std::io::Result<()> {
 }
 
 fn entry_dto(info: crate::fs::Info) -> EntryDto {
+    let id = crate::macos_proto::item_identifier(&info.object_id, &info.path, info.dir);
     EntryDto {
         name: info.name,
         path: info.path,
         dir: info.dir,
         size: info.size,
-        id: crate::macos_proto::item_identifier(&info.object_id, &info.path, info.dir),
+        id,
     }
 }
 
