@@ -1308,18 +1308,19 @@ impl<'a> SyncEngine<'a> {
                     let _ = move_local_to_trash(&dest, &self.cfg.local_path);
                 }
             } else {
-                // The scan skipped this file. Keep the local bytes.
-                if move_local_to_trash(&dest, &self.cfg.local_path).is_err() {
-                    let copy = self.unique_conflict_path(p, &conflict_name(p, &self.machine, self.now));
-                    let copy_abs = self
-                        .cfg
-                        .local_path
-                        .join(copy.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if let Some(parent) = copy_abs.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = fs::rename(&dest, &copy_abs);
+                // The scan skipped this file. Keep the local bytes beside the download.
+                let copy = self.unique_conflict_path(p, &conflict_name(p, &self.machine, self.now));
+                let copy_abs = self
+                    .cfg
+                    .local_path
+                    .join(copy.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(parent) = copy_abs.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| SyncStoreError::Message(e.to_string()))?;
                 }
+                fs::rename(&dest, &copy_abs)
+                    .map_err(|e| SyncStoreError::Message(e.to_string()))?;
+                self.state.note_conflict(p, &copy);
             }
         }
         if let Err(e) = fs::rename(&tmp, &dest) {
@@ -2271,23 +2272,21 @@ mod engine_tests {
             }])
             .await
             .unwrap();
-        let mut found_local = false;
-        fn walk(dir: &std::path::Path, found: &mut bool) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else if std::fs::read_to_string(&path).ok().as_deref() == Some("keep-me") {
-                    *found = true;
-                }
-            }
-        }
-        walk(dir.path(), &mut found_local);
-        if let Some(home) = std::env::var_os("HOME") {
-            walk(&std::path::PathBuf::from(home).join(".local/share/Trash"), &mut found_local);
-        }
-        assert!(found_local, "local edits must not be deleted");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "remote-bytes"
+        );
+        let copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.contains("conflict")
+                    && std::fs::read_to_string(entry.path()).ok().as_deref() == Some("keep-me")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "local edits must stay beside the download");
+        assert!(engine.state.conflicts.values().any(|copy| copy.contains("conflict")));
     }
 
     #[tokio::test]
