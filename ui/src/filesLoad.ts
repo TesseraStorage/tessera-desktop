@@ -5,7 +5,15 @@ export type FilesLoadState = {
   syncing: boolean;
   loaded: number;
   initial: boolean;
+  slow?: boolean;
 };
+
+export const FOCUS_REFRESH_MS = 15_000;
+export const SLOW_REFRESH_MS = 1_500;
+
+export function shouldRefreshOnFocus(lastRefreshAt: number, now = Date.now()): boolean {
+  return lastRefreshAt <= 0 || now - lastRefreshAt >= FOCUS_REFRESH_MS;
+}
 
 export function filesLoadingCopy(state: FilesLoadState): string | null {
   if (state.entries === null || (state.initial && state.syncing && state.entries.length === 0)) {
@@ -16,13 +24,12 @@ export function filesLoadingCopy(state: FilesLoadState): string | null {
   return null;
 }
 
-export function filesSyncBanner(state: FilesLoadState): string | null {
-  if (state.syncing && state.entries && state.entries.length > 0) {
-    return state.loaded > 0
-      ? `Syncing your files… ${state.loaded} found`
-      : "Syncing your files…";
-  }
-  return null;
+export function filesHeaderSync(state: FilesLoadState): string | null {
+  const visible = !!state.entries && state.entries.length > 0;
+  const initialStreaming = state.initial && state.syncing && visible;
+  const slowRefresh = !!state.slow && state.syncing;
+  if (!initialStreaming && !slowRefresh) return null;
+  return state.loaded > 0 ? `Syncing… ${state.loaded} found` : "Syncing…";
 }
 
 export function entriesAfterFailure<T>(entries: T[] | null): T[] {

@@ -267,9 +267,9 @@ jobs:
           mkdir -p target/release/bundle/dmg
           arch="${{ matrix.arch }}"
           if [ "$arch" = "x86_64" ]; then
-            dmg="target/release/bundle/dmg/Tessera_1.1.3_x64.dmg"
+            dmg="target/release/bundle/dmg/Tessera_1.1.4_x64.dmg"
           else
-            dmg="target/release/bundle/dmg/Tessera_1.1.3_aarch64.dmg"
+            dmg="target/release/bundle/dmg/Tessera_1.1.4_aarch64.dmg"
           fi
           bash scripts/package-macos-dmg.sh "$app" "$dmg"
       - name: Package layout and shared libraries
