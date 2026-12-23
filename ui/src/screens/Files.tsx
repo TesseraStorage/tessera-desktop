@@ -21,7 +21,7 @@ import { acceptFileDrop, dropClientPoint, dropPlatform, externalDropAllowed, rea
 import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
 import { plainTransferError, shown } from "../plain";
-import { browseResultIsCurrent, entriesAfterFailure, filesLoadError, filesLoadingCopy, filesSyncBanner, keepRefreshError } from "../filesLoad";
+import { browseResultIsCurrent, entriesAfterFailure, filesHeaderSync, filesLoadError, filesLoadingCopy, keepRefreshError, shouldRefreshOnFocus, SLOW_REFRESH_MS } from "../filesLoad";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
 function detailsShown(settings: Settings): boolean {
@@ -73,6 +73,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches);
   const [activity, setActivity] = useState<{ label: string; done: number; total: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [refreshSlow, setRefreshSlow] = useState(false);
   const [catalogLoaded, setCatalogLoaded] = useState(0);
   const [catalogReady, setCatalogReady] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -80,6 +81,8 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const pendingHide = useRef<Set<string>>(new Set());
   const busy = useRef(false);
   const catchUpBusy = useRef(false);
+  const lastRefreshAt = useRef(0);
+  const slowRefreshTimer = useRef<number | undefined>(undefined);
   const loadBusy = useRef(false);
   const loadQueued = useRef(false);
   const loadSeq = useRef(0);
@@ -135,7 +138,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const catchUp = useCallback(async () => {
     if (catchUpBusy.current) return;
     catchUpBusy.current = true;
+    lastRefreshAt.current = Date.now();
     setSyncing(true);
+    if (slowRefreshTimer.current) window.clearTimeout(slowRefreshTimer.current);
+    slowRefreshTimer.current = window.setTimeout(() => setRefreshSlow(true), SLOW_REFRESH_MS);
     try {
       await invoke("refresh");
       setRefreshError(null);
@@ -143,13 +149,25 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       setEntries((current) => entriesAfterFailure(current));
       setRefreshError(filesLoadError(err));
     } finally {
+      if (slowRefreshTimer.current) {
+        window.clearTimeout(slowRefreshTimer.current);
+        slowRefreshTimer.current = undefined;
+      }
+      setRefreshSlow(false);
       setSyncing(false);
       setCatalogReady(true);
       catchUpBusy.current = false;
+      lastRefreshAt.current = Date.now();
     }
     await loadRef.current();
     libraryChanged();
   }, []);
+
+  const refreshOnFocus = useCallback(() => {
+    if (document.visibilityState === "hidden") return;
+    if (!shouldRefreshOnFocus(lastRefreshAt.current)) return;
+    void catchUp();
+  }, [catchUp]);
 
   const retryLoad = useCallback(() => {
     setRefreshError(null);
@@ -159,7 +177,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
 
   useEffect(() => {
     void catchUp();
-  }, [prefix, catchUp]);
+    return () => {
+      if (slowRefreshTimer.current) window.clearTimeout(slowRefreshTimer.current);
+    };
+  }, [catchUp]);
 
   useEffect(() => {
     const tick = () => {
@@ -167,13 +188,13 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       void catchUp();
     };
     const timer = window.setInterval(tick, 45_000);
-    window.addEventListener("focus", tick);
+    window.addEventListener("focus", refreshOnFocus);
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     if (import.meta.env.VITE_E2E !== "1") {
       void import("@tauri-apps/api/window")
         .then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(({ payload }) => {
-          if (payload) void catchUp();
+          if (payload) refreshOnFocus();
         }))
         .then((stop) => {
           if (cancelled) stop();
@@ -184,10 +205,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      window.removeEventListener("focus", tick);
+      window.removeEventListener("focus", refreshOnFocus);
       unlisten?.();
     };
-  }, [catchUp]);
+  }, [catchUp, refreshOnFocus]);
 
   useEffect(() => {
     if (import.meta.env.VITE_E2E === "1") return;
@@ -647,6 +668,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }
 
   const crumbs = prefix ? prefix.split("/") : [];
+  const loadingCopy = filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady });
+  const headerSync = filesHeaderSync({
+    entries,
+    syncing,
+    loaded: catalogLoaded,
+    initial: !catalogReady,
+    slow: refreshSlow,
+  });
   const selectedEntry = selected.length === 1 ? entries?.find((entry) => entry.path === selected[0]) : undefined;
   const menuPaths = menu?.path ? (selected.includes(menu.path) ? selected : [menu.path]) : [];
   const showDetails = detailsShown(settings);
@@ -700,18 +729,26 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   return (
     <>
       <div className="toolbar">
-        <Crumbs
-          crumbs={[{ label: "Files", path: "" }, ...crumbs.map((part, index) => ({ label: part, path: crumbs.slice(0, index + 1).join("/") }))]}
-          dropTarget={dropTarget}
-          onOpen={setPrefix}
-          onDragOver={(event, path) => {
-            if (!isInternalDrag(event) && !isOsFileDrag(event)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            setDropTarget(path);
-          }}
-          onDrop={(event, path) => onFolderDrop(event, path)}
-        />
+        <div className="toolbar-lead">
+          <Crumbs
+            crumbs={[{ label: "Files", path: "" }, ...crumbs.map((part, index) => ({ label: part, path: crumbs.slice(0, index + 1).join("/") }))]}
+            dropTarget={dropTarget}
+            onOpen={setPrefix}
+            onDragOver={(event, path) => {
+              if (!isInternalDrag(event) && !isOsFileDrag(event)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setDropTarget(path);
+            }}
+            onDrop={(event, path) => onFolderDrop(event, path)}
+          />
+          {headerSync && (
+            <span className="header-sync" role="status">
+              <Loader2 size={12} className="spin" />
+              <span>{headerSync}</span>
+            </span>
+          )}
+        </div>
         <label className="search-field">
           <Search size={14} />
           <input id="search" className="search" type="search" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -829,16 +866,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             <button className="btn" type="button" onClick={retryLoad}>Retry</button>
           </div>
         )}
-        {filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
-          <div className="banner progress" role="status">
-            <Loader2 size={16} className="spin" />
-            <p>{filesSyncBanner({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
-          </div>
+        {loadingCopy && (
+          <p className="lede">{loadingCopy}</p>
         )}
-        {filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady }) && (
-          <p className="lede">{filesLoadingCopy({ entries, syncing, loaded: catalogLoaded, initial: !catalogReady })}</p>
-        )}
-        {entries?.length === 0 && !activity && !syncing && !error && (
+        {entries?.length === 0 && !activity && !loadingCopy && !error && (
           <div className="empty">
             <div>
               {!query && <Lockup variant="mark" />}

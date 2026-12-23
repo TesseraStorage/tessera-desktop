@@ -351,10 +351,18 @@ textarea { min-height: 64px; resize: vertical; }
   border-bottom: 1px solid var(--line);
   overflow: visible;
 }
+.toolbar-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-right: auto;
+  height: 100%;
+}
 .crumbs {
   font-weight: 580;
   letter-spacing: -0.02em;
-  margin-right: auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -362,6 +370,29 @@ textarea { min-height: 64px; resize: vertical; }
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+.header-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 14rem;
+  height: 20px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1;
+}
+.header-sync svg { flex: none; }
+.header-sync span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .crumbs button {
   border: 0;

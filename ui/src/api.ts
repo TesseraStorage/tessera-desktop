@@ -180,12 +180,14 @@ let appStore = false;
 let fakeLatest = "";
 let showDownload = false;
 let updateFailed = false;
+let refreshDelayMs = 0;
 if (e2e && typeof sessionStorage !== "undefined") {
   username = sessionStorage.getItem("tessera-e2e-username") ?? "";
   appStore = sessionStorage.getItem("tessera-e2e-app-store") === "1";
   fakeLatest = sessionStorage.getItem("tessera-e2e-latest") ?? "";
   showDownload = sessionStorage.getItem("tessera-e2e-download") === "1";
   updateFailed = sessionStorage.getItem("tessera-e2e-update-error") === "1";
+  refreshDelayMs = Number(sessionStorage.getItem("tessera-e2e-refresh-delay") ?? "0") || 0;
 }
 
 const DEEP = ["Project files", "2024", "client-delivery", "final-masters", "reels"];
@@ -703,15 +705,20 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
     case "open_dashboard":
     case "open_release":
       return undefined as T;
+    case "refresh":
+      if (refreshDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, refreshDelayMs));
+      }
+      return undefined as T;
     case "app_info":
-      return { version: "1.1.3", updates: !appStore } as T;
+      return { version: "1.1.4", updates: !appStore } as T;
     case "check_update":
       if (updateFailed) throw new Error("Couldn't check for updates right now. Try again later.");
-      if (appStore) return { enabled: false, current: "1.1.3", latest: "", available: false } as T;
+      if (appStore) return { enabled: false, current: "1.1.4", latest: "", available: false } as T;
       if (fakeLatest) {
-        return { enabled: true, current: "1.1.3", latest: fakeLatest, available: fakeLatest !== "1.1.3" } as T;
+        return { enabled: true, current: "1.1.4", latest: fakeLatest, available: fakeLatest !== "1.1.4" } as T;
       }
-      return { enabled: true, current: "1.1.3", latest: "1.1.3", available: false } as T;
+      return { enabled: true, current: "1.1.4", latest: "1.1.4", available: false } as T;
     default:
       return undefined as T;
   }
@@ -738,6 +745,10 @@ if (e2e && typeof window !== "undefined") {
     __tesseraSyncScene?: (scene: SyncScene) => void;
     __tesseraDriveScene?: (scene: DriveScene) => void;
     __tesseraAccountFails?: (on: boolean) => void;
+    __tesseraRefreshDelay?: (ms: number) => void;
+  };
+  hook.__tesseraRefreshDelay = (ms: number) => {
+    refreshDelayMs = ms;
   };
   hook.__tesseraSyncScene = (scene: SyncScene) => {
     syncScene = scene;

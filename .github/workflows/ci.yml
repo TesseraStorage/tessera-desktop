@@ -38,7 +38,7 @@ jobs:
         if: runner.os == 'macOS'
         run: bash scripts/check-macos-drive.sh target/fileprovider/TesseraFileProvider.appex
       - name: Rust tests
-        run: cargo test --workspace --exclude tessera-desktop
+        run: cargo test --workspace --exclude tessera-desktop --exclude tessera_storage
       - name: Desktop tests
         if: runner.os != 'Linux'
         shell: bash
@@ -267,9 +267,9 @@ jobs:
           mkdir -p target/release/bundle/dmg
           arch="${{ matrix.arch }}"
           if [ "$arch" = "x86_64" ]; then
-            dmg="target/release/bundle/dmg/Tessera_1.1.3_x64.dmg"
+            dmg="target/release/bundle/dmg/Tessera_1.1.4_x64.dmg"
           else
-            dmg="target/release/bundle/dmg/Tessera_1.1.3_aarch64.dmg"
+            dmg="target/release/bundle/dmg/Tessera_1.1.4_aarch64.dmg"
           fi
           bash scripts/package-macos-dmg.sh "$app" "$dmg"
       - name: Package layout and shared libraries

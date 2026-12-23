@@ -3,8 +3,8 @@ import {
   browseResultIsCurrent,
   entriesAfterFailure,
   filesLoadError,
+  filesHeaderSync,
   filesLoadingCopy,
-  filesSyncBanner,
   keepRefreshError,
 } from "./filesLoad";
 
@@ -70,23 +70,58 @@ describe("files loading copy", () => {
     ).toBeNull();
   });
 
-  it("shows a quiet syncing banner after files are visible", () => {
+  it("keeps a fast later refresh silent", () => {
     expect(
-      filesSyncBanner({
+      filesHeaderSync({
         entries: [{ path: "notes.txt" }],
         syncing: true,
         loaded: 300,
         initial: false,
+        slow: false,
       }),
-    ).toBe("Syncing your files… 300 found");
+    ).toBeNull();
+  });
+
+  it("shows a compact header status while the first listing is still arriving", () => {
     expect(
-      filesSyncBanner({
+      filesHeaderSync({
+        entries: [{ path: "notes.txt" }],
+        syncing: true,
+        loaded: 300,
+        initial: true,
+        slow: false,
+      }),
+    ).toBe("Syncing… 300 found");
+    expect(
+      filesHeaderSync({
         entries: [{ path: "notes.txt" }],
         syncing: true,
         loaded: 0,
-        initial: false,
+        initial: true,
+        slow: false,
       }),
-    ).toBe("Syncing your files…");
+    ).toBe("Syncing…");
+  });
+
+  it("shows a compact header status after a slow refresh", () => {
+    expect(
+      filesHeaderSync({
+        entries: [{ path: "notes.txt" }],
+        syncing: true,
+        loaded: 800,
+        initial: false,
+        slow: true,
+      }),
+    ).toBe("Syncing… 800 found");
+    expect(
+      filesHeaderSync({
+        entries: [{ path: "notes.txt" }],
+        syncing: false,
+        loaded: 800,
+        initial: false,
+        slow: true,
+      }),
+    ).toBeNull();
   });
 
   it("does not keep loading forever after a browse or refresh failure", () => {
@@ -115,11 +150,12 @@ describe("files loading copy", () => {
     assertPlain(message);
     assertPlain(filesLoadingCopy({ entries: null, syncing: true, loaded: 4, initial: true }) ?? "");
     assertPlain(
-      filesSyncBanner({
+      filesHeaderSync({
         entries: [{ path: "a" }],
         syncing: true,
         loaded: 4,
-        initial: false,
+        initial: true,
+        slow: false,
       }) ?? "",
     );
   });
