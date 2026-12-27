@@ -1016,16 +1016,53 @@ impl Engine {
 
     pub async fn move_path(&self, from: &str, to: &str) -> Result<(), EngineError> {
         let to = reject_upload_path(to)?;
-        if let Some(existing) = self.db.object_by_path(&to)? {
-            if existing.object_id != from {
-                self.trash(&existing.logical_path).await?;
-            }
+        let from = from.trim_matches('/').to_string();
+        if from.is_empty() || from == to {
+            return Ok(());
         }
-        let current = self
-            .db
-            .object_by_path(from)?
-            .ok_or_else(|| EngineError::NotFound(from.into()))?;
-        self.rewrite_to(&current, &to).await
+        if let Some(current) = self.db.object_by_path(&from)? {
+            if let Some(existing) = self.db.object_by_path(&to)? {
+                if existing.object_id != current.object_id {
+                    self.trash(&existing.logical_path).await?;
+                }
+            }
+            return self.rewrite_to(&current, &to).await;
+        }
+        let objects = self.db.objects()?;
+        if !source_is_folder(&objects, &from) {
+            return Err(EngineError::NotFound(from));
+        }
+        if path_taken(&objects, &to) {
+            return Err(EngineError::Blocked(
+                "Something with that name is already in that folder.".into(),
+            ));
+        }
+        let related: Vec<ObjectRecord> = objects
+            .into_iter()
+            .filter(|object| {
+                matches!(object.kind, ObjectKind::File | ObjectKind::Folder)
+                    && (object.logical_path == from
+                        || object.logical_path.starts_with(&format!("{from}/")))
+            })
+            .collect();
+        if related.is_empty() {
+            return Err(EngineError::NotFound(from));
+        }
+        for object in related {
+            let rest = object
+                .logical_path
+                .strip_prefix(from.as_str())
+                .unwrap_or("")
+                .to_string();
+            let new_logical = format!("{to}{rest}");
+            let remote = match object.kind {
+                ObjectKind::Folder => paths::folder_marker_remote(&new_logical),
+                ObjectKind::File => reject_upload_path(&new_logical)?,
+                _ => continue,
+            };
+            self.rewrite_to(&object, &remote).await?;
+        }
+        Ok(())
     }
 
     pub async fn restore_version(&self, object_id: &str) -> Result<(), EngineError> {
@@ -2191,6 +2228,21 @@ mod tests {
         engine.dismiss(&id).unwrap();
         assert!(engine.db.job(&id).unwrap().is_none());
         engine.stop();
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn move_path_renames_a_folder_and_the_files_inside_it() {
+        let (engine, store, dir) = setup();
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        store.release.notify_one();
+        let id = engine.enqueue_upload(&file, "notes/hello.txt").unwrap();
+        wait_status(&engine, &id, JobStatus::Done).await;
+        engine.move_path("notes", "archive").await.unwrap();
+        assert!(engine.db.object_by_path("notes/hello.txt").unwrap().is_none());
+        let moved = engine.db.object_by_path("archive/hello.txt").unwrap().unwrap();
+        assert_eq!(moved.logical_path, "archive/hello.txt");
         engine.stop();
     }
 
