@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
 import { ChevronDown, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
 import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
 import { beginInternalDrag, endInternalDrag, internalDragBlocksUpload, INTERNAL_DRAG, MOVE_EVENT, pathsToMove, readDragPaths } from "../drag";
@@ -22,6 +22,10 @@ import { formatBytes, formatDay, formatRelative, formatWhen } from "../format";
 import { UPLOADS_PAUSED, plainGateBanner } from "../words";
 import { plainTransferError, shown } from "../plain";
 import { browseResultIsCurrent, entriesAfterFailure, filesHeaderSync, filesLoadError, filesLoadingCopy, keepRefreshError, shouldRefreshOnFocus, SLOW_REFRESH_MS } from "../filesLoad";
+import { parentFolderLabel } from "../searchPlace";
+import { destPathForRename, renameNameError, renameSelection } from "../rename";
+import { nextFocusIndex } from "../virtual";
+import { useVirtualFiles } from "../useVirtualFiles";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
 function detailsShown(settings: Settings): boolean {
@@ -36,15 +40,17 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   onAccountRefresh: () => Promise<Account | null>;
 }) {
   const [prefix, setPrefixState] = useState(currentFolder);
+  const [query, setQuery] = useState("");
   const setPrefix = useCallback((next: string) => {
+    setQuery("");
     openFolder(next);
     setSelected([]);
   }, []);
   useEffect(() => watchFolder(() => {
+    setQuery("");
     setPrefixState(currentFolder());
     setSelected([]);
   }), []);
-  const [query, setQuery] = useState("");
   const [sort, setSort] = useState("name");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [entries, setEntries] = useState<Entry[] | null>(null);
@@ -66,6 +72,13 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [naming, setNaming] = useState(false);
   const [folderName, setFolderName] = useState("");
+  const [renaming, setRenaming] = useState<Entry | null>(null);
+  const [renameName, setRenameName] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [focusIndex, setFocusIndex] = useState(0);
+  const pendingFocus = useRef<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; path: string | null } | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const uploadMenuAnchor = useRef<HTMLButtonElement>(null);
@@ -88,6 +101,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const loadSeq = useRef(0);
   const loadRef = useRef<() => Promise<void>>(async () => undefined);
   const error = keepRefreshError(refreshError, browseError);
+  const searching = query.trim().length > 0;
+  const virtual = useVirtualFiles({
+    scrollerRef: contentRef,
+    count: entries?.length ?? 0,
+    view,
+    searching,
+  });
+  const fileColumns = virtual.columns;
 
   const load = useCallback(async () => {
     const requestId = ++loadSeq.current;
@@ -315,7 +336,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       const target = event.target as HTMLElement;
       if (event.key === "Escape") {
         const openLayer = document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop");
-        const busy = menu !== null || naming || moving || uploadOpen || viewer !== null || openLayer !== null;
+        const busy = menu !== null || naming || moving || uploadOpen || viewer !== null || renaming !== null || openLayer !== null;
         const closeDetails = !busy && detailsShown(settings) && selected.length === 1;
         if (busy || closeDetails) {
           event.preventDefault();
@@ -323,6 +344,8 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         }
         setMenu(null);
         setNaming(false);
+        setRenaming(null);
+        setRenameBusy(false);
         setMoving(false);
         setCollision(null);
         setUploadOpen(false);
@@ -333,8 +356,28 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       if (viewer !== null) return;
       const modalOpen = menu !== null || naming || moving || uploadOpen || viewer !== null
         || collision !== null
+        || renaming !== null
         || document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop") !== null;
       if (modalOpen) return;
+      if (event.key === "F2" && selected.length === 1 && selectedEntry) {
+        event.preventDefault();
+        beginRename(selectedEntry);
+        return;
+      }
+      if (entries && entries.length > 0 && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+        if (!fileAreaFocused()) return;
+        if (view === "list" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) return;
+        event.preventDefault();
+        const next = nextFocusIndex({
+          index: focusIndex,
+          count: entries.length,
+          columns: fileColumns,
+          key: event.key,
+          view,
+        });
+        moveFocus(next);
+        return;
+      }
       if (event.key === "/" || ((event.metaKey || event.ctrlKey) && (event.key === "f" || event.key === "k"))) {
         event.preventDefault();
         document.getElementById("search")?.focus();
@@ -544,7 +587,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   async function openEntry(entry: Entry) {
     if (entry.entry_kind === "folder") {
       setPrefix(entry.path);
-      setSelected([]);
       return;
     }
     if (!isMedia(entry)) return;
@@ -556,9 +598,51 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     setViewer(index >= 0 ? index : 0);
   }
 
+  function beginRename(entry: Entry) {
+    setMenu(null);
+    setRenaming(entry);
+    setRenameName(entry.name);
+    setRenameBusy(false);
+  }
+
+  async function submitRename(event: FormEvent) {
+    event.preventDefault();
+    if (!renaming || renameBusy) return;
+    const problem = renameNameError(renaming.name, renameName);
+    if (problem) {
+      onNotice(problem);
+      return;
+    }
+    const to = destPathForRename(renaming.path, renameName);
+    setRenameBusy(true);
+    try {
+      await invoke("rename_path", { from: renaming.path, to });
+      setRenaming(null);
+      setSelected([to]);
+      await load();
+      libraryChanged();
+    } catch (err) {
+      onNotice(shown(err));
+    } finally {
+      setRenameBusy(false);
+    }
+  }
+
+  function moveFocus(next: number) {
+    const list = entries ?? [];
+    if (!list[next]) return;
+    setFocusIndex(next);
+    setSelected([list[next].path]);
+    anchor.current = list[next].path;
+    pendingFocus.current = next;
+    virtual.scrollToIndex(next);
+  }
+
   function selectAt(path: string, event: MouseEvent) {
     if (event.button !== 0) return;
     const paths = (entries ?? []).map((entry) => entry.path);
+    const index = paths.indexOf(path);
+    if (index >= 0) setFocusIndex(index);
     if (event.shiftKey && anchor.current) {
       const start = paths.indexOf(anchor.current);
       const end = paths.indexOf(path);
@@ -725,6 +809,43 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     return () => query.removeEventListener("change", apply);
   }, []);
   const menuEntry = menu?.path ? entries?.find((entry) => entry.path === menu.path) : undefined;
+  const visibleEntries = (entries ?? []).slice(virtual.range.start, virtual.range.end);
+  const activeIndex = Math.min(focusIndex, Math.max(0, (entries?.length ?? 1) - 1));
+  const tabStopIndex = activeIndex >= virtual.range.start && activeIndex < virtual.range.end
+    ? activeIndex
+    : virtual.range.start;
+  const virtualized = virtual.range.end - virtual.range.start < (entries?.length ?? 0);
+  const visibleRows = Math.ceil(visibleEntries.length / Math.max(1, fileColumns));
+  const visibleGridHeight = visibleRows === 0 ? 0 : visibleRows * virtual.rowHeight + Math.max(0, visibleRows - 1) * virtual.gap;
+  const gridPadTop = virtualized ? virtual.range.startRow * (virtual.rowHeight + virtual.gap) : 0;
+  const gridPadBottom = virtualized ? Math.max(0, virtual.range.totalHeight - gridPadTop - visibleGridHeight) : 0;
+
+  useEffect(() => {
+    if (!renaming) return;
+    const input = renameInput.current;
+    if (!input) return;
+    input.focus();
+    const range = renameSelection(renaming.name, renaming.entry_kind);
+    input.setSelectionRange(range.start, range.end);
+  }, [renaming]);
+
+  useEffect(() => {
+    const count = entries?.length ?? 0;
+    if (count === 0) {
+      setFocusIndex(0);
+      return;
+    }
+    setFocusIndex((current) => Math.min(current, count - 1));
+  }, [entries]);
+
+  useEffect(() => {
+    const index = pendingFocus.current;
+    if (index === null) return;
+    const node = contentRef.current?.querySelector<HTMLElement>(`[data-file-index="${index}"]`);
+    if (!node) return;
+    pendingFocus.current = null;
+    node.focus();
+  }, [entries, virtual.range.start, virtual.range.end, focusIndex]);
 
   return (
     <>
@@ -826,6 +947,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       <div className={`browser${showPanel ? " details-open" : ""}${narrow ? " narrow" : ""}`}>
       <div className="pane">
       <div
+        ref={contentRef}
         className={dropping ? "content drop" : "content"}
         onContextMenu={(event) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, path: null }); }}
         onDragOver={(event) => { if (!isOsFileDrag(event)) return; event.preventDefault(); setDropping(true); setDropTarget(readDropFolder(event.target as Element)); }}
@@ -879,34 +1001,56 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           </div>
         )}
         {view === "grid" ? (
-          <div className="grid">
-            {entries?.map((entry) => (
-              <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
-                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={0} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
+          <div
+            className="grid"
+            role="grid"
+            aria-label="Files"
+            style={virtualized ? {
+              gridTemplateColumns: `repeat(${fileColumns}, minmax(0, 1fr))`,
+              paddingTop: gridPadTop,
+              paddingBottom: gridPadBottom,
+            } : undefined}
+          >
+            {visibleEntries.map((entry, offset) => {
+              const index = virtual.range.start + offset;
+              return (
+              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === tabStopIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={-1} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <div className={entry.entry_kind === "folder" ? "thumb folder-mark" : "thumb"}>
                   {entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}
                   {(entry.media === "video_native" || entry.media === "video_remux") && (
-                    <span className="play-badge" role="button" tabIndex={0} aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openEntry(entry); } }}><Play size={16} /></span>
+                    <span className="play-badge" role="button" tabIndex={-1} aria-label="Play" onClick={(event) => { event.stopPropagation(); openEntry(entry); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openEntry(entry); } }}><Play size={16} /></span>
                   )}
                   {entry.entry_kind !== "folder" && <span className="type-badge">{typeLabel(entry)}</span>}
                 </div>
                 <strong>{entry.name}</strong>
+                {searching && <SearchPlace path={entry.path} />}
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)} · {formatDay(entry.updated)}</span>
               </button>
-            ))}
+              );
+            })}
           </div>
         ) : (
-          <div className="list">
+          <div className="list" role="grid" aria-label="Files">
             <div className="list-head"><span /><span /><span>Name</span><span>Size</span><span>Date</span></div>
-            {entries?.map((entry) => (
-              <button key={entry.path} draggable className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onKeyDown={(event) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
-                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={0} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
+            <div className="list-body" style={{ height: virtual.range.totalHeight || undefined, position: "relative" }}>
+            {visibleEntries.map((entry, offset) => {
+              const index = virtual.range.start + offset;
+              const top = index * (virtual.rowHeight + virtual.gap);
+              return (
+              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === tabStopIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} style={{ position: "absolute", top, left: 0, right: 0 }} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onKeyDown={(event: ReactKeyboardEvent<HTMLButtonElement>) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+                <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={-1} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <span className={entry.entry_kind === "folder" ? "list-thumb folder-mark" : "list-thumb"}>{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
-                <strong>{entry.name}</strong>
+                <span className="list-name">
+                  <strong>{entry.name}</strong>
+                  {searching && <SearchPlace path={entry.path} />}
+                </span>
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)}</span>
                 <span className="meta when">{formatWhen(entry.updated)}</span>
               </button>
-            ))}
+              );
+            })}
+            </div>
           </div>
         )}
         {dropping && (
@@ -958,6 +1102,9 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             {selectedEntry.entry_kind === "file" && <><dt>File fingerprint</dt><dd className="sha">{selectedEntry.sha256 || "—"}</dd></>}
           </dl>
           {selectedEntry.entry_kind === "folder" && <p className="legal">Includes everything inside this folder.</p>}
+          <div className="inspector-actions">
+            <button type="button" className="btn" onClick={() => beginRename(selectedEntry)}>Rename</button>
+          </div>
           {selectedEntry.entry_kind === "file" && (
             <Versions
               path={selectedEntry.path}
@@ -988,6 +1135,9 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           {!menu.path && selected.length === 0 && <button role="menuitem" onClick={() => { setMenu(null); setFolderName(""); setNaming(true); }}>New folder</button>}
           {menuEntry?.entry_kind === "file" && (
             <button role="menuitem" onClick={() => { setSelected([menuEntry.path]); setDetails(true); setMenu(null); }}>Details</button>
+          )}
+          {menuEntry && menuPaths.length === 1 && (
+            <button role="menuitem" onClick={() => beginRename(menuEntry)}>Rename</button>
           )}
           {menu.path && <button role="menuitem" onClick={() => download(menuPaths)}>Download</button>}
           {menu.path && <button role="menuitem" onClick={() => { setDestPath(""); setMoving(true); setMenu(null); }}>Move</button>}
@@ -1028,6 +1178,27 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           </form>
         </Overlay>
       )}
+      {renaming && (
+        <Overlay label="Rename" onClose={() => { if (!renameBusy) setRenaming(null); }}>
+          <form className="prompt" onSubmit={(event) => void submitRename(event)}>
+            <h2>Rename</h2>
+            <p className="lede">Choose a new name for this {renaming.entry_kind === "folder" ? "folder" : "file"}.</p>
+            <label htmlFor="rename-name">Name</label>
+            <input
+              ref={renameInput}
+              id="rename-name"
+              type="text"
+              value={renameName}
+              disabled={renameBusy}
+              onChange={(event) => setRenameName(event.target.value)}
+            />
+            <div className="actions">
+              <button className="btn primary" disabled={renameBusy || !renameName.trim()}>{renameBusy ? "Saving…" : "Rename"}</button>
+              <button type="button" className="btn" disabled={renameBusy} onClick={() => setRenaming(null)}>Cancel</button>
+            </div>
+          </form>
+        </Overlay>
+      )}
       {naming && (
         <Overlay label="New folder" onClose={() => setNaming(false)}>
           <form className="prompt" onSubmit={createFolder}>
@@ -1045,6 +1216,17 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       <Queue jobs={jobs} onAction={(id, action) => invoke("transfer_action", { id, action }).then(() => transfers().then(setJobs))} />
     </>
   );
+}
+
+function fileAreaFocused(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body) return true;
+  return Boolean(active.closest(".content, .tile, .list-row, .grid, .list"));
+}
+
+function SearchPlace({ path }: { path: string }) {
+  const label = parentFolderLabel(path);
+  return <span className="place" title={label}>{label}</span>;
 }
 
 function selectionSummary(files: number, folders: number): string {

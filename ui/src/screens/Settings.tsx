@@ -75,6 +75,7 @@ export function SettingsScreen({ settings, onChange }: { settings: Settings; onC
         <span><kbd>/</kbd> or <kbd>{mod}</kbd> <kbd>K</kbd> search</span>
         <span><kbd>{mod}</kbd> <kbd>1</kbd> list</span>
         <span><kbd>{mod}</kbd> <kbd>2</kbd> grid</span>
+        <span><kbd>F2</kbd> rename</span>
         <span><kbd>Delete</kbd> move to Trash</span>
         <span><kbd>I</kbd> details</span>
         <span><kbd>Esc</kbd> close what is open</span>

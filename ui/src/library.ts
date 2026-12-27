@@ -9,7 +9,6 @@ export function currentFolder(): string {
 }
 
 export function openFolder(next: string) {
-  if (prefix === next) return;
   prefix = next;
   for (const listener of folderListeners) listener();
 }

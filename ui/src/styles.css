@@ -759,6 +759,19 @@ textarea { min-height: 64px; resize: vertical; }
 .list-thumb svg { width: 16px; height: 16px; }
 .meta { color: var(--muted); font-size: 12px; }
 .tile .meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.place {
+  display: block;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.list-name { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.list-body { position: relative; }
+.inspector-actions { margin-top: 12px; }
 .list { display: flex; flex-direction: column; }
 .list-head, .list-row {
   display: grid;

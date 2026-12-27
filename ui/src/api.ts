@@ -320,17 +320,25 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
         } as T;
     case "browse": {
       const prefix = String(args?.prefix ?? "");
-      if (manyCount > 0) {
+      const query = String(args?.query ?? "").trim().toLowerCase();
+      const many = manyCount > 0
+        ? Array.from({ length: manyCount }, (_, index) => ({
+            name: `item-${index + 1}`,
+            path: `item-${index + 1}`,
+            entry_kind: "folder" as const,
+            size: 1_000_000 * (index + 1),
+            updated: "2026-12-11T12:00:00Z",
+            version: 0,
+            media: "other" as const,
+          }))
+        : null;
+      if (query) {
+        const rows = many ?? library();
+        return rows.filter((entry) => entry.path.toLowerCase().includes(query) || entry.name.toLowerCase().includes(query)) as T;
+      }
+      if (many) {
         if (prefix !== "") return [] as T;
-        return Array.from({ length: manyCount }, (_, index) => ({
-          name: `item-${index + 1}`,
-          path: `item-${index + 1}`,
-          entry_kind: "folder" as const,
-          size: 1_000_000 * (index + 1),
-          updated: "2026-12-11T12:00:00Z",
-          version: 0,
-          media: "other" as const,
-        })) as T;
+        return many as T;
       }
       return library().filter((entry) => parentOf(entry.path) === prefix) as T;
     }
@@ -349,6 +357,25 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
         }
       }
       return [...paths].sort((a, b) => a.localeCompare(b)) as T;
+    }
+    case "rename_path": {
+      if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("tessera-e2e-rename-fail") === "1") {
+        throw new Error("os error 13");
+      }
+      const from = String(args?.from ?? "");
+      const to = String(args?.to ?? "").trim();
+      if (!from || !to) throw new Error("Enter a name.");
+      const all = library();
+      if (all.some((entry) => entry.path === to || entry.path.startsWith(`${to}/`))) {
+        throw new Error("Something with that name is already in that folder.");
+      }
+      for (const entry of all) {
+        if (entry.path === from || entry.path.startsWith(`${from}/`)) {
+          entry.path = `${to}${entry.path.slice(from.length)}`;
+          entry.name = baseOf(entry.path);
+        }
+      }
+      return undefined as T;
     }
     case "create_folder": {
       const parent = String(args?.parent ?? "").replace(/\/+$/, "");
