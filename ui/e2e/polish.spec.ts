@@ -130,6 +130,7 @@ test("a transfer overlay does not shrink the file grid", async ({ page }) => {
   });
   await expect(page.locator(".queue")).toBeVisible();
   await expect(page.locator(".queue").getByText("clip2.webm", { exact: true })).toBeVisible();
+  await expectExpandedTransferRow(page);
   const after = await page.locator(".browser").boundingBox();
   expect(after?.height).toBe(before?.height);
   await expectBannerClearOfFirstTile(page);
@@ -142,6 +143,27 @@ test("low-balance banner does not cover the first row of files", async ({ page }
   await expect(page.getByText("Your technical validation upload is used. You can still download once. Top up to upload more.")).toBeVisible();
   await expectBannerClearOfFirstTile(page);
 });
+
+async function expectExpandedTransferRow(page: Page) {
+  const queue = page.locator(".queue");
+  const row = queue.locator(".job").first();
+  await expect(row).toBeVisible();
+  const queueBox = await queue.boundingBox();
+  const rowBox = await row.boundingBox();
+  expect(queueBox && rowBox).toBeTruthy();
+  if (!queueBox || !rowBox) return;
+  expect(queueBox.height).toBeGreaterThan(40);
+  expect(rowBox.height).toBeGreaterThan(20);
+  expect(rowBox.y).toBeGreaterThanOrEqual(queueBox.y - 1);
+  expect(rowBox.y + rowBox.height).toBeLessThanOrEqual(queueBox.y + queueBox.height + 1);
+  const control = row.locator(".bar, .btn").first();
+  await expect(control).toBeVisible();
+  const controlBox = await control.boundingBox();
+  expect(controlBox?.height ?? 0).toBeGreaterThan(0);
+  const viewport = page.viewportSize();
+  expect(rowBox.y).toBeGreaterThanOrEqual(0);
+  expect(rowBox.y + rowBox.height).toBeLessThanOrEqual((viewport?.height ?? 0) + 1);
+}
 
 async function boxesOverlap(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
@@ -207,6 +229,21 @@ test("at 880x600 Transfers stays clear of Details, the first file row, the banne
   expect(await boxesOverlap(queueBox, selectionBox)).toBe(false);
   await expect(details.getByRole("button", { name: "Rename" })).toBeVisible();
   await page.screenshot({ path: `${shots}/files-880x600-polish.png` });
+
+  await page.locator(".queue").getByRole("button", { name: "Transfers" }).click();
+  await expect(page.locator(".queue").getByRole("button", { name: "Transfers" })).toHaveAttribute("aria-expanded", "true");
+  await expectExpandedTransferRow(page);
+});
+
+test("at 1280x800 an expanded Transfers card shows a transfer row and its controls", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await signIn(page);
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraShowFolder?: () => void }).__tesseraShowFolder?.();
+  });
+  await expect(page.locator(".queue")).toBeVisible();
+  await expect(page.locator(".queue").getByRole("button", { name: "Transfers" })).toHaveAttribute("aria-expanded", "true");
+  await expectExpandedTransferRow(page);
 });
 
 test("releasing a marquee outside the file area does not swallow the next click", async ({ page }) => {

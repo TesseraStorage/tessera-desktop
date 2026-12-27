@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
 import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
 import { beginInternalDrag, endInternalDrag, internalDragBlocksUpload, INTERNAL_DRAG, MOVE_EVENT, pathsToMove, readDragPaths } from "../drag";
@@ -875,7 +875,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pane = paneRef.current;
     const content = contentRef.current;
     if (!pane || !content) return;
@@ -902,7 +902,18 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         if (selection) bottom = Math.max(bottom, paneBottom - selection.getBoundingClientRect().top + 6);
         if (banner) bottom = Math.max(bottom, paneBottom - banner.getBoundingClientRect().top + 6);
         queue.style.bottom = `${Math.ceil(bottom)}px`;
-        queue.style.maxHeight = "40px";
+        const expanded = queue.querySelector(".collapse")?.getAttribute("aria-expanded") === "true";
+        if (!expanded) {
+          queue.style.maxHeight = "40px";
+        } else {
+          const first = content.querySelector<HTMLElement>(".tile, .list-row");
+          const ceiling = first ? first.getBoundingClientRect().bottom + 8 : pane.getBoundingClientRect().top + 8;
+          const available = Math.floor(paneBottom - bottom - ceiling);
+          const explicit = queue.dataset.userExpanded === "true";
+          const floor = explicit ? 148 : 80;
+          const room = Math.max(floor, pane.clientHeight - bottom - 8);
+          queue.style.maxHeight = `${Math.min(Math.max(floor, available), room)}px`;
+        }
       }
     };
     apply();
