@@ -105,14 +105,6 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
 
   return (
     <div className="content trash-page">
-      {emptying && (
-        <div className="pane-status">
-          <div className="banner progress" role="status">
-            <Loader2 size={16} className="spin" />
-            <p>{emptyingTrash(done, total)}</p>
-          </div>
-        </div>
-      )}
       <div className="sync-head">
         <div>
           <h1>Trash</h1>
@@ -154,6 +146,14 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
             </div>
           </div>
         </Overlay>
+      )}
+      {emptying && (
+        <div className="pane-status">
+          <div className="banner progress" role="status">
+            <Loader2 size={16} className="spin" />
+            <p>{emptyingTrash(done, total)}</p>
+          </div>
+        </div>
       )}
       {pendingDelete && (
         <Overlay labelledBy="delete-forever-title" onClose={() => setPendingDelete(null)}>

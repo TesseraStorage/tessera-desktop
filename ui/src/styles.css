@@ -656,26 +656,24 @@ input, textarea, select, .inspector, .inspector input, .prompt, .account, .lede,
 .content { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 24px; }
 .pane-status {
   position: absolute;
-  top: 10px;
   left: 12px;
   right: 12px;
-  z-index: 6;
+  bottom: 12px;
+  z-index: 7;
   display: flex;
   flex-direction: column;
   gap: 8px;
   pointer-events: none;
 }
-.pane-status .banner,
-.pane-status .pane-loading { pointer-events: none; }
-.pane-status .banner .btn { pointer-events: auto; }
-.pane-loading {
-  margin: 0;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--raised) 92%, transparent);
-  border: 1px solid var(--line);
-  width: max-content;
-  max-width: 100%;
+.pane:has(.selection-bar) .pane-status { bottom: 64px; }
+.pane-status .banner {
+  pointer-events: auto;
+  box-shadow: var(--shadow);
+}
+.trash-page .pane-status {
+  position: sticky;
+  top: auto;
+  bottom: 12px;
 }
 .marquee {
   position: absolute;
@@ -850,12 +848,13 @@ input, textarea, select, .inspector, .inspector input, .prompt, .account, .lede,
 .empty h2 { color: var(--ink); font-size: 18px; margin: 0 0 6px; }
 .prompt, .versions {
   width: min(640px, 100%);
-  background: var(--raised);
+  background: var(--bg);
   color: var(--ink);
   border-radius: 16px;
   padding: 20px 22px 16px;
   border: 1px solid var(--line);
   box-shadow: var(--shadow);
+  opacity: 1;
 }
 .versions header { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
 .versions h2 { margin: 0; font-size: 20px; letter-spacing: -0.03em; }
@@ -894,14 +893,17 @@ input, textarea, select, .inspector, .inspector input, .prompt, .account, .lede,
   max-height: min(320px, calc(100% - 88px));
   overflow: auto;
   padding: 8px 16px 12px;
-  background: var(--raised);
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow);
   animation: rise-in 140ms ease;
+  opacity: 1;
 }
 .job-folder { color: var(--muted); }
-.main:has(.selection-bar) .queue { bottom: 72px; }
+.pane:has(.selection-bar) .queue { bottom: 72px; }
+.pane:has(.pane-status) .queue { bottom: 96px; }
+.pane:has(.selection-bar):has(.pane-status) .queue { bottom: 148px; }
 .queue header { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; letter-spacing: 0.02em; text-transform: uppercase; }
 .queue header .btn { margin-left: auto; text-transform: none; letter-spacing: 0; }
 .job { display: flex; align-items: center; gap: 16px; padding: 8px 0; }
@@ -966,9 +968,12 @@ input, textarea, select, .inspector, .inspector input, .prompt, .account, .lede,
   place-items: center;
   padding: 24px;
   z-index: 70;
-  animation: fade-in 140ms ease;
 }
-.overlay .prompt { animation: rise-in 140ms ease; }
+.overlay .prompt {
+  animation: rise-in 140ms ease;
+  opacity: 1;
+  background: var(--bg);
+}
 .viewer-backdrop {
   position: fixed;
   inset: 0;
@@ -1211,8 +1216,8 @@ kbd {
   to { opacity: 1; }
 }
 @keyframes rise-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: none; }
+  from { transform: translateY(6px); }
+  to { transform: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1249,6 +1254,20 @@ kbd {
 :root[data-theme="dark"] .prompt {
   border: 1px solid color-mix(in srgb, white 22%, var(--line));
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+:root[data-theme="dark"] .prompt,
+:root[data-theme="dark"] .versions,
+:root[data-theme="dark"] .queue {
+  background: var(--color-ink-750);
+  opacity: 1;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .prompt,
+  :root[data-theme="system"] .versions,
+  :root[data-theme="system"] .queue {
+    background: var(--color-ink-750);
+    opacity: 1;
+  }
 }
 .form-stack select { max-width: 320px; }
 .form-stack .lede { margin-bottom: 18px; }

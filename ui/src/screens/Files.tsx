@@ -952,10 +952,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             }}
             onDrop={(event, path) => onFolderDrop(event, path)}
           />
-          {headerSync && (
+          {(headerSync || loadingCopy) && (
             <span className="header-sync" role="status">
               <Loader2 size={12} className="spin" />
-              <span>{headerSync}</span>
+              <span>{headerSync ?? loadingCopy}</span>
             </span>
           )}
         </div>
@@ -1037,7 +1037,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       </div>
       <div className={`browser${showPanel ? " details-open" : ""}${narrow ? " narrow" : ""}`}>
       <div className="pane">
-      {(gateText || activity || error || loadingCopy) && (
+      {(gateText || activity || error) && (
         <div className="pane-status">
           {gateText && (
             <div className="banner" role="status">
@@ -1056,9 +1056,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
               <p>{error}</p>
               <button className="btn" type="button" onClick={retryLoad}>Retry</button>
             </div>
-          )}
-          {loadingCopy && (
-            <p className="lede pane-loading" role="status">{loadingCopy}</p>
           )}
         </div>
       )}
@@ -1221,6 +1218,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           </Tip>
         </div>
       )}
+      <Queue jobs={jobs} onAction={(id, action) => invoke("transfer_action", { id, action }).then(() => transfers().then(setJobs))} />
       </div>
       {showPanel && (
         <aside className="inspector ready" id="inspector" aria-label="Details">
@@ -1359,7 +1357,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           </form>
         </Overlay>
       )}
-      <Queue jobs={jobs} onAction={(id, action) => invoke("transfer_action", { id, action }).then(() => transfers().then(setJobs))} />
     </>
   );
 }

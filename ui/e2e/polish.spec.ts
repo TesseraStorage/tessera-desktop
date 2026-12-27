@@ -52,6 +52,10 @@ test("Files polish: shortcut hint, details, preview, selection, and menus", asyn
   expect((menuBox?.y ?? 0) + (menuBox?.height ?? 0)).toBeLessThanOrEqual((viewport?.height ?? 0) + 1);
   await page.keyboard.press("Escape");
 
+  await page.getByRole("button", { name: "harbor.mp4" }).click();
+  await expect(page.getByRole("complementary", { name: "Details" })).toBeVisible();
+  await expectBannerClearOfFirstTile(page);
+  await expectQueueClearOfDetails(page);
   await page.screenshot({ path: `${shots}/files-polish-details.png` });
 });
 
@@ -80,6 +84,16 @@ test("sign out asks for confirmation and defaults to Cancel", async ({ page }) =
   const dialog = page.getByRole("dialog", { name: "Sign out" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  const card = dialog.locator(".prompt");
+  await expect(card).toHaveCSS("opacity", "1");
+  const opaque = await card.evaluate((node) => {
+    const color = getComputedStyle(node).backgroundColor;
+    const match = color.match(/rgba?\(([^)]+)\)/);
+    if (!match) return false;
+    const parts = match[1].split(",").map((part) => Number(part.trim()));
+    return parts.length < 4 || parts[3] === 1;
+  });
+  expect(opaque).toBe(true);
   await page.screenshot({ path: `${shots}/sign-out-confirm.png` });
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("button", { name: "harbor.mp4" })).toBeVisible();
@@ -118,13 +132,42 @@ test("a transfer overlay does not shrink the file grid", async ({ page }) => {
   await expect(page.locator(".queue").getByText("clip2.webm", { exact: true })).toBeVisible();
   const after = await page.locator(".browser").boundingBox();
   expect(after?.height).toBe(before?.height);
+  await expectBannerClearOfFirstTile(page);
+  await expectQueueClearOfDetails(page);
   await page.screenshot({ path: `${shots}/files-transfers-overlay.png` });
 });
 
-test("low-balance banner does not push the file grid down", async ({ page }) => {
+test("low-balance banner does not cover the first row of files", async ({ page }) => {
   await signIn(page);
-  const before = await page.locator(".tile").first().boundingBox();
   await expect(page.getByText("Your technical validation upload is used. You can still download once. Top up to upload more.")).toBeVisible();
-  const after = await page.locator(".tile").first().boundingBox();
-  expect(after?.y).toBe(before?.y);
+  await expectBannerClearOfFirstTile(page);
 });
+
+async function boxesOverlap(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+async function expectBannerClearOfFirstTile(page: Page) {
+  const banner = page.locator(".pane-status .banner").first();
+  await expect(banner).toBeVisible();
+  const tile = page.locator(".tile").first();
+  await expect(tile).toBeVisible();
+  const bannerBox = await banner.boundingBox();
+  const tileBox = await tile.boundingBox();
+  expect(bannerBox && tileBox).toBeTruthy();
+  if (!bannerBox || !tileBox) return;
+  expect(await boxesOverlap(bannerBox, tileBox)).toBe(false);
+  expect(bannerBox.y).toBeGreaterThan(tileBox.y + tileBox.height - 1);
+}
+
+async function expectQueueClearOfDetails(page: Page) {
+  const queue = page.locator(".queue");
+  const details = page.getByRole("complementary", { name: "Details" });
+  if (await queue.count() === 0 || await details.count() === 0) return;
+  const queueBox = await queue.boundingBox();
+  const detailsBox = await details.boundingBox();
+  expect(queueBox && detailsBox).toBeTruthy();
+  if (!queueBox || !detailsBox) return;
+  expect(await boxesOverlap(queueBox, detailsBox)).toBe(false);
+  expect(queueBox.x + queueBox.width).toBeLessThanOrEqual(detailsBox.x + 1);
+}
