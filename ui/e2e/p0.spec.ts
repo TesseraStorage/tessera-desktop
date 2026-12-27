@@ -121,3 +121,70 @@ test("a large folder mounts only visible files and arrow keys move focus", async
   expect(listMounted).toBeGreaterThan(0);
   expect(listMounted).toBeLessThan(80);
 });
+
+test("Tab still reaches a file after the virtualized list is scrolled", async ({ page }) => {
+  await signIn(page);
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraMany?: (count: number) => void }).__tesseraMany?.(5000);
+  });
+  await pick(page, "Sort", "size");
+  await pick(page, "Sort", "name");
+  await expect(page.getByRole("button", { name: "item-1", exact: true })).toBeVisible();
+
+  async function tabFromSearchToFile(selector: string) {
+    await page.locator(".content").evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await expect(page.locator(selector).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "item-1", exact: true })).toHaveCount(0);
+    const tabStops = await page.locator(selector).evaluateAll((nodes) => nodes.filter((node) => (node as HTMLElement).tabIndex === 0).length);
+    expect(tabStops).toBe(1);
+    await page.getByPlaceholder("Search").focus();
+    for (let step = 0; step < 12; step += 1) {
+      await page.keyboard.press("Tab");
+      const landed = await page.evaluate((sel) => {
+        const active = document.activeElement;
+        return !!active && active.matches(sel);
+      }, selector);
+      if (landed) return;
+    }
+    throw new Error(`Tab never reached ${selector}`);
+  }
+
+  await tabFromSearchToFile(".tile");
+  await page.getByRole("button", { name: "List" }).click();
+  await expect(page.locator(".list-row").first()).toBeVisible();
+  await tabFromSearchToFile(".list-row");
+});
+
+test("arrow keys stay in the sidebar instead of jumping into the files", async ({ page }) => {
+  await signIn(page);
+  const notes = page.getByRole("treeitem", { name: "Notes", exact: true });
+  await notes.focus();
+  await expect(notes).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(".tile:focus, .list-row:focus")).toHaveCount(0);
+  await expect(notes).toBeFocused();
+});
+
+test("scrolled grid rows keep the normal gap", async ({ page }) => {
+  await signIn(page);
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraMany?: (count: number) => void }).__tesseraMany?.(200);
+  });
+  await pick(page, "Sort", "size");
+  await pick(page, "Sort", "name");
+  await expect(page.getByRole("button", { name: "item-1", exact: true })).toBeVisible();
+  await page.locator(".content").evaluate((node) => {
+    node.scrollTop = 1200;
+  });
+  await expect(page.getByRole("button", { name: "item-1", exact: true })).toHaveCount(0);
+  const gap = await page.locator(".tile").evaluateAll((nodes) => {
+    const boxes = nodes.map((node) => node.getBoundingClientRect()).sort((a, b) => a.y - b.y || a.x - b.x);
+    const first = boxes[0];
+    const below = boxes.find((box) => box.y > first.y + 8 && Math.abs(box.x - first.x) < 2);
+    return below ? Math.round(below.y - first.bottom) : -1;
+  });
+  expect(gap).toBeGreaterThanOrEqual(10);
+  expect(gap).toBeLessThanOrEqual(14);
+});

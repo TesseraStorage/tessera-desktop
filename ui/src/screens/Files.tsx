@@ -365,6 +365,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         return;
       }
       if (entries && entries.length > 0 && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+        if (!fileAreaFocused()) return;
         if (view === "list" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) return;
         event.preventDefault();
         const next = nextFocusIndex({
@@ -810,6 +811,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const menuEntry = menu?.path ? entries?.find((entry) => entry.path === menu.path) : undefined;
   const visibleEntries = (entries ?? []).slice(virtual.range.start, virtual.range.end);
   const activeIndex = Math.min(focusIndex, Math.max(0, (entries?.length ?? 1) - 1));
+  const tabStopIndex = activeIndex >= virtual.range.start && activeIndex < virtual.range.end
+    ? activeIndex
+    : virtual.range.start;
+  const virtualized = virtual.range.end - virtual.range.start < (entries?.length ?? 0);
+  const visibleRows = Math.ceil(visibleEntries.length / Math.max(1, fileColumns));
+  const visibleGridHeight = visibleRows === 0 ? 0 : visibleRows * virtual.rowHeight + Math.max(0, visibleRows - 1) * virtual.gap;
+  const gridPadTop = virtualized ? virtual.range.startRow * (virtual.rowHeight + virtual.gap) : 0;
+  const gridPadBottom = virtualized ? Math.max(0, virtual.range.totalHeight - gridPadTop - visibleGridHeight) : 0;
 
   useEffect(() => {
     if (!renaming) return;
@@ -996,17 +1005,16 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             className="grid"
             role="grid"
             aria-label="Files"
-            style={virtual.range.end - virtual.range.start < (entries?.length ?? 0) ? {
+            style={virtualized ? {
               gridTemplateColumns: `repeat(${fileColumns}, minmax(0, 1fr))`,
+              paddingTop: gridPadTop,
+              paddingBottom: gridPadBottom,
             } : undefined}
           >
-            {virtual.range.start > 0 && (
-              <div className="virtual-spacer" style={{ height: virtual.range.startRow * (virtual.rowHeight + virtual.gap) }} />
-            )}
             {visibleEntries.map((entry, offset) => {
               const index = virtual.range.start + offset;
               return (
-              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === activeIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === tabStopIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "tile selected" : "tile"}${dropTarget === entry.path ? " drop-target" : ""}`} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
                 <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={-1} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <div className={entry.entry_kind === "folder" ? "thumb folder-mark" : "thumb"}>
                   {entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}
@@ -1021,9 +1029,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
               </button>
               );
             })}
-            {virtual.range.end < (entries?.length ?? 0) && (
-              <div className="virtual-spacer" style={{ height: Math.max(0, virtual.range.totalHeight - virtual.range.startRow * (virtual.rowHeight + virtual.gap) - Math.ceil(visibleEntries.length / Math.max(1, fileColumns)) * (virtual.rowHeight + virtual.gap) + virtual.gap) }} />
-            )}
           </div>
         ) : (
           <div className="list" role="grid" aria-label="Files">
@@ -1033,7 +1038,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
               const index = virtual.range.start + offset;
               const top = index * (virtual.rowHeight + virtual.gap);
               return (
-              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === activeIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} style={{ position: "absolute", top, left: 0, right: 0 }} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onKeyDown={(event: ReactKeyboardEvent<HTMLButtonElement>) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
+              <button key={entry.path} type="button" draggable data-file-index={index} tabIndex={index === tabStopIndex ? 0 : -1} aria-label={entry.name} className={`${selected.includes(entry.path) ? "list-row selected" : "list-row"}${dropTarget === entry.path ? " drop-target" : ""}`} style={{ position: "absolute", top, left: 0, right: 0 }} onClick={(event) => selectAt(entry.path, event)} onDoubleClick={() => openEntry(entry)} onFocus={() => setFocusIndex(index)} onKeyDown={(event: ReactKeyboardEvent<HTMLButtonElement>) => { if (event.key === "Enter") openEntry(entry); }} onDragStart={(event) => onItemDragStart(event, entry.path)} onDragEnd={onItemDragEnd} onDragOver={(event) => { if (entry.entry_kind !== "folder" || (!isInternalDrag(event) && !isOsFileDrag(event))) return; event.preventDefault(); event.stopPropagation(); setDropTarget(entry.path); }} data-drop-folder={entry.entry_kind === "folder" ? entry.path : undefined} onDrop={(event) => { if (entry.entry_kind === "folder") onFolderDrop(event, entry.path); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelected((current) => current.includes(entry.path) ? current : [entry.path]); setFocusIndex(index); setMenu({ x: event.clientX, y: event.clientY, path: entry.path }); }}>
                 <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={-1} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <span className={entry.entry_kind === "folder" ? "list-thumb folder-mark" : "list-thumb"}>{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
                 <span className="list-name">
@@ -1211,6 +1216,12 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       <Queue jobs={jobs} onAction={(id, action) => invoke("transfer_action", { id, action }).then(() => transfers().then(setJobs))} />
     </>
   );
+}
+
+function fileAreaFocused(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body) return true;
+  return Boolean(active.closest(".content, .tile, .list-row, .grid, .list"));
 }
 
 function SearchPlace({ path }: { path: string }) {

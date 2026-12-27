@@ -307,4 +307,33 @@ describe("Files search, rename, and virtualization", () => {
     fireEvent.keyDown(window, { key: "End" });
     await waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("item-40"));
   });
+
+  it("keeps a file tab stop after the active item is scrolled out of view", async () => {
+    browse.mockImplementation(async () => manyEntries(5000));
+    renderFiles();
+    await waitFor(() => expect(screen.getByText("item-1")).toBeTruthy());
+    const content = document.querySelector(".content") as HTMLDivElement;
+    content.scrollTop = 80_000;
+    fireEvent.scroll(content);
+    await waitFor(() => {
+      const tiles = [...document.querySelectorAll<HTMLElement>(".tile")];
+      expect(tiles.length).toBeGreaterThan(0);
+      expect(tiles.some((node) => node.getAttribute("aria-label") === "item-1")).toBe(false);
+      expect(tiles.filter((node) => node.tabIndex === 0)).toHaveLength(1);
+    });
+  });
+
+  it("does not steal arrow keys when focus is outside the file area", async () => {
+    browse.mockImplementation(async () => manyEntries(40));
+    renderFiles();
+    await waitFor(() => expect(screen.getByText("item-1")).toBeTruthy());
+    const search = screen.getByPlaceholderText("Search");
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(search);
+    const details = screen.getByRole("button", { name: "Details" });
+    details.focus();
+    fireEvent.keyDown(details, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(details);
+  });
 });

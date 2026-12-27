@@ -1020,22 +1020,17 @@ impl Engine {
         if from.is_empty() || from == to {
             return Ok(());
         }
-        if let Some(current) = self.db.object_by_path(&from)? {
-            if let Some(existing) = self.db.object_by_path(&to)? {
-                if existing.object_id != current.object_id {
-                    self.trash(&existing.logical_path).await?;
-                }
-            }
-            return self.rewrite_to(&current, &to).await;
-        }
         let objects = self.db.objects()?;
-        if !source_is_folder(&objects, &from) {
-            return Err(EngineError::NotFound(from));
-        }
         if path_taken(&objects, &to) {
             return Err(EngineError::Blocked(
                 "Something with that name is already in that folder.".into(),
             ));
+        }
+        if let Some(current) = self.db.object_by_path(&from)? {
+            return self.rewrite_to(&current, &to).await;
+        }
+        if !source_is_folder(&objects, &from) {
+            return Err(EngineError::NotFound(from));
         }
         let related: Vec<ObjectRecord> = objects
             .into_iter()
@@ -2243,6 +2238,57 @@ mod tests {
         assert!(engine.db.object_by_path("notes/hello.txt").unwrap().is_none());
         let moved = engine.db.object_by_path("archive/hello.txt").unwrap().unwrap();
         assert_eq!(moved.logical_path, "archive/hello.txt");
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn move_path_rejects_renaming_a_file_onto_an_existing_file() {
+        let (engine, store, dir) = setup();
+        let first = dir.path().join("a.txt");
+        let second = dir.path().join("b.txt");
+        std::fs::write(&first, b"aaa").unwrap();
+        std::fs::write(&second, b"bbb").unwrap();
+        store.release.notify_one();
+        let id_a = engine.enqueue_upload(&first, "a.txt").unwrap();
+        wait_status(&engine, &id_a, JobStatus::Done).await;
+        store.release.notify_one();
+        let id_b = engine.enqueue_upload(&second, "b.txt").unwrap();
+        wait_status(&engine, &id_b, JobStatus::Done).await;
+
+        let err = engine.move_path("a.txt", "b.txt").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Something with that name is already in that folder."
+        );
+        assert!(engine.db.object_by_path("a.txt").unwrap().is_some());
+        assert!(engine.db.object_by_path("b.txt").unwrap().is_some());
+        assert!(catalog::trash_entries(&engine.db.objects().unwrap()).is_empty());
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn move_path_rejects_renaming_a_file_onto_an_existing_folder() {
+        let (engine, store, dir) = setup();
+        let file = dir.path().join("a.txt");
+        let nested = dir.path().join("c.txt");
+        std::fs::write(&file, b"aaa").unwrap();
+        std::fs::write(&nested, b"ccc").unwrap();
+        store.release.notify_one();
+        let id_a = engine.enqueue_upload(&file, "a.txt").unwrap();
+        wait_status(&engine, &id_a, JobStatus::Done).await;
+        store.release.notify_one();
+        let id_c = engine.enqueue_upload(&nested, "Docs/c.txt").unwrap();
+        wait_status(&engine, &id_c, JobStatus::Done).await;
+
+        let err = engine.move_path("a.txt", "Docs").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Something with that name is already in that folder."
+        );
+        assert!(engine.db.object_by_path("a.txt").unwrap().is_some());
+        assert!(engine.db.object_by_path("Docs/c.txt").unwrap().is_some());
+        assert!(engine.db.object_by_path("Docs").unwrap().is_none());
+        assert!(catalog::trash_entries(&engine.db.objects().unwrap()).is_empty());
         engine.stop();
     }
 
