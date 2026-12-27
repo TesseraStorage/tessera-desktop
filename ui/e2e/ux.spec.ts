@@ -69,7 +69,9 @@ test("the video player has no side panel and closing leaves fullscreen", async (
   await expect(dialog.locator(".player-side")).toHaveCount(0);
   await page.screenshot({ path: `${shots}/player.png` });
   await dialog.getByRole("button", { name: "Full screen" }).click({ force: true });
-  await dialog.getByRole("button", { name: "Close", exact: true }).click({ force: true });
+  const close = dialog.getByRole("button", { name: "Close", exact: true });
+  await expect(close).toBeVisible();
+  await close.click({ force: true });
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => document.fullscreenElement)).toBeNull();
   await page.screenshot({ path: `${shots}/after-close.png` });
@@ -156,8 +158,11 @@ test("a video folder upload does not list thumbnail saves", async ({ page }) => 
   await page.evaluate(() => {
     (window as unknown as { __tesseraShowFolder?: () => void }).__tesseraShowFolder?.();
   });
-  await expect(page.getByText("holiday/clip1.mp4")).toBeVisible();
-  await expect(page.getByText("holiday/clip2.webm")).toBeVisible();
+  await expect(page.locator(".queue").getByText("clip1.mp4", { exact: true })).toBeVisible();
+  await expect(page.locator(".queue").getByText("clip2.webm", { exact: true })).toBeVisible();
+  await expect(page.locator(".queue").getByText("holiday").first()).toBeVisible();
+  await expect(page.getByText("holiday/clip1.mp4")).toHaveCount(0);
+  await expect(page.getByText("holiday/clip2.webm")).toHaveCount(0);
   await expect(page.getByText(".tessera-thumbs")).toHaveCount(0);
   await expect(page.getByText("0093e1ceb050c584a3e1")).toHaveCount(0);
   await expect(page.locator(".queue header span").first()).toHaveText("2");

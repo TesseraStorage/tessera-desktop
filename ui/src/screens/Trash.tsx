@@ -115,7 +115,7 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
         </button>
       </div>
       {emptying && (
-        <div className="banner progress" role="status">
+        <div className="trash-emptying" role="status">
           <Loader2 size={16} className="spin" />
           <p>{emptyingTrash(done, total)}</p>
         </div>

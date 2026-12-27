@@ -79,6 +79,7 @@ export function App() {
     doneMessage: null,
   });
   const [accountError, setAccountError] = useState<string | null>(null);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const onOptimize = useCallback((next: OptimizeUi) => setOptimize(next), []);
 
   const refreshAccount = useCallback(async () => {
@@ -217,6 +218,30 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  useEffect(() => {
+    if (import.meta.env.VITE_E2E === "1") return;
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<string>("menu-action", (event) => {
+          const action = event.payload;
+          if (action === "settings") setView("settings");
+          else if (action === "sign-out") setConfirmSignOut(true);
+          else window.dispatchEvent(new CustomEvent("tessera-menu", { detail: action }));
+        }),
+      )
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, []);
+
   if (!phase) return <div className="frame"><main className="auth"><p className="lede" role="status">Connecting to Tessera…</p></main></div>;
   if (phase.kind !== "signed_in") {
     const notice = phase.kind === "signed_out" ? phase.notice : undefined;
@@ -237,7 +262,7 @@ export function App() {
         </div>
         <div className="nav-foot">
           <button className="nav-item" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><SettingsIcon size={16} /> Settings</button>
-          <button className="nav-item" onClick={() => void invoke<Phase>("logout").then(setPhase).catch((err) => setNotice(shown(err)))}><LogOut size={16} /> Sign out</button>
+          <button className="nav-item" onClick={() => setConfirmSignOut(true)}><LogOut size={16} /> Sign out</button>
         </div>
       </nav>
       <main className="main">
@@ -290,6 +315,27 @@ export function App() {
       </main>
     </div>
     {notice && <Notice text={notice} onDismiss={() => setNotice(null)} />}
+    {confirmSignOut && (
+      <Overlay labelledBy="sign-out-title" onClose={() => setConfirmSignOut(false)}>
+        <div className="prompt">
+          <h2 id="sign-out-title">Sign out</h2>
+          <p className="lede">Sign out of Tessera on this computer?</p>
+          <div className="actions">
+            <button className="btn" type="button" autoFocus onClick={() => setConfirmSignOut(false)}>Cancel</button>
+            <button
+              className="btn danger"
+              type="button"
+              onClick={() => {
+                setConfirmSignOut(false);
+                void invoke<Phase>("logout").then(setPhase).catch((err) => setNotice(shown(err)));
+              }}
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </Overlay>
+    )}
     {offer && (
       <Overlay label="A newer version is available" onClose={() => { dismissedUpdate.current = true; setOffer(null); }}>
         <form className="prompt update-prompt" onSubmit={(event) => {

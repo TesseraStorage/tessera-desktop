@@ -46,6 +46,21 @@ describe("virtualRange", () => {
     expect(range.start).toBe(0);
     expect(range.end).toBe(12);
   });
+
+  it("keeps the last rows mounted when scrollTop is past the shorter list", () => {
+    const range = virtualRange({
+      count: 5000,
+      columns: 1,
+      rowHeight: 61,
+      gap: 0,
+      scrollTop: 325990,
+      viewportHeight: 744,
+      overscan: 3,
+    });
+    expect(range.end).toBe(5000);
+    expect(range.start).toBeLessThan(5000);
+    expect(range.end - range.start).toBeGreaterThan(0);
+  });
 });
 
 describe("nextFocusIndex", () => {

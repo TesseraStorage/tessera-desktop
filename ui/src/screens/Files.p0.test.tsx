@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openFolder } from "../library";
+import { resetFilesPrefs } from "../filesPrefs";
+import { openFolder, resetFolderHistory } from "../library";
 import type { Entry, Settings } from "../types";
 import { FilesScreen } from "./Files";
 
@@ -147,6 +148,8 @@ function mockViewport() {
 
 describe("Files search, rename, and virtualization", () => {
   beforeEach(() => {
+    resetFolderHistory();
+    resetFilesPrefs();
     openFolder("");
     browse.mockReset();
     invoke.mockReset();
@@ -181,6 +184,8 @@ describe("Files search, rename, and virtualization", () => {
 
   afterEach(() => {
     cleanup();
+    resetFolderHistory();
+    resetFilesPrefs();
     openFolder("");
   });
 

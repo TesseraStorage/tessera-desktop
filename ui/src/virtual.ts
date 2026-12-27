@@ -40,7 +40,9 @@ export function virtualRange({
   if (viewportHeight <= 0 || rowHeight <= 0) {
     return { start: 0, end: count, totalHeight, startRow: 0 };
   }
-  const startRow = Math.max(0, Math.floor(scrollTop / stride) - overscan);
+  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const top = Math.min(Math.max(0, scrollTop), maxScroll);
+  const startRow = Math.max(0, Math.floor(top / stride) - overscan);
   const visible = Math.ceil(viewportHeight / stride) + 1;
   const endRow = Math.min(rows, startRow + visible + overscan * 2);
   return {

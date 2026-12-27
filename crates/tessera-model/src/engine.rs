@@ -47,7 +47,8 @@ fn join_dest(dest_dir: &str, name: &str) -> String {
 
 fn path_taken(objects: &[ObjectRecord], path: &str) -> bool {
     objects.iter().any(|object| {
-        object.logical_path == path || object.logical_path.starts_with(&format!("{path}/"))
+        matches!(object.kind, ObjectKind::File | ObjectKind::Folder)
+            && (object.logical_path == path || object.logical_path.starts_with(&format!("{path}/")))
     })
 }
 
@@ -2289,6 +2290,33 @@ mod tests {
         assert!(engine.db.object_by_path("Docs/c.txt").unwrap().is_some());
         assert!(engine.db.object_by_path("Docs").unwrap().is_none());
         assert!(catalog::trash_entries(&engine.db.objects().unwrap()).is_empty());
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn move_path_allows_renaming_onto_a_name_that_is_only_in_trash() {
+        let (engine, store, dir) = setup();
+        let first = dir.path().join("a.txt");
+        let second = dir.path().join("b.txt");
+        std::fs::write(&first, b"aaa").unwrap();
+        std::fs::write(&second, b"bbb").unwrap();
+        store.release.notify_one();
+        let id_a = engine.enqueue_upload(&first, "a.txt").unwrap();
+        wait_status(&engine, &id_a, JobStatus::Done).await;
+        store.release.notify_one();
+        let id_b = engine.enqueue_upload(&second, "b.txt").unwrap();
+        wait_status(&engine, &id_b, JobStatus::Done).await;
+
+        engine.trash("b.txt").await.unwrap();
+        assert!(engine.db.object_by_path("b.txt").unwrap().is_none());
+        assert!(catalog::trash_entries(&engine.db.objects().unwrap())
+            .iter()
+            .any(|entry| entry.logical_path == "b.txt"));
+
+        engine.move_path("a.txt", "b.txt").await.unwrap();
+        assert!(engine.db.object_by_path("a.txt").unwrap().is_none());
+        let renamed = engine.db.object_by_path("b.txt").unwrap().unwrap();
+        assert_eq!(renamed.logical_path, "b.txt");
         engine.stop();
     }
 

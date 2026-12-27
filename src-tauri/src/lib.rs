@@ -35,6 +35,7 @@ use tessera_storage::generate_recovery_phrase;
 use tessera_vfs::{CatalogStore, DrivePhase, DriveSupervisor};
 use tokio_util::sync::CancellationToken;
 
+mod app_menu;
 mod updates;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -2496,9 +2497,13 @@ pub fn run() {
             }
             let _ = APP.set(app.handle().clone());
             app.manage(desktop);
+            app_menu::install(app.handle())?;
             // Linux keeps the native title bar. A custom drag region does not
             // move, resize, or close the window reliably under GNOME on Wayland.
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            app_menu::on_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

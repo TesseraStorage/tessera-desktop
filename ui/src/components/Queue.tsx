@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, Globe, X } from "lucide-react";
 import { invoke } from "../api";
 import { holdWindowFullscreen } from "../fullscreen";
@@ -9,6 +9,7 @@ import { homePoint, type HomePoint } from "../here";
 import { plainTransferError } from "../moveCopy";
 import { transferStatus } from "../transferStatus";
 import { visibleTransfers } from "../transfers";
+import { transferFileName, transferFolderLabel } from "../transferPlace";
 import { WorldMap, type MapPlace } from "./WorldMap";
 import type { Job } from "../types";
 
@@ -34,8 +35,7 @@ function finished(job: Job): boolean {
 }
 
 function fileName(path: string): string {
-  const parts = path.split(/[/\\]/);
-  return parts[parts.length - 1] || path;
+  return transferFileName(path);
 }
 
 export function Queue({
@@ -45,7 +45,9 @@ export function Queue({
   jobs: Job[];
   onAction: (id: string, action: string) => void;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => typeof window === "undefined" || window.innerHeight > 640);
+  const [compact, setCompact] = useState(() => typeof window !== "undefined" && window.innerHeight <= 640);
+  const userExpanded = useRef(false);
   const [mapId, setMapId] = useState<string | null>(null);
   const [places, setPlaces] = useState<MapPlace[]>([]);
   const [home] = useState<HomePoint | null>(() => homePoint());
@@ -56,6 +58,30 @@ export function Queue({
   useEffect(() => {
     if (mapId && !jobs.some((job) => job.id === mapId)) setMapId(null);
   }, [jobs, mapId]);
+
+  useLayoutEffect(() => {
+    const pane = document.querySelector(".pane");
+    const browser = document.querySelector(".browser");
+    if (!pane) return;
+    const apply = () => {
+      const stackedDetails = Boolean(browser?.classList.contains("details-open") && browser.classList.contains("narrow"));
+      const tight = pane.clientHeight < 520 || window.innerHeight <= 640 || stackedDetails;
+      setCompact(tight);
+      if (tight && !userExpanded.current) setOpen(false);
+      if (!tight && !userExpanded.current) setOpen(true);
+    };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(pane);
+    const mutations = browser ? new MutationObserver(apply) : null;
+    if (browser && mutations) mutations.observe(browser, { attributes: true, attributeFilter: ["class"] });
+    window.addEventListener("resize", apply);
+    return () => {
+      observer.disconnect();
+      mutations?.disconnect();
+      window.removeEventListener("resize", apply);
+    };
+  }, []);
 
   useEffect(() => {
     if (!mapId) return;
@@ -96,9 +122,13 @@ export function Queue({
 
   if (visible.length === 0 && !mapped) return null;
   return (
-    <section className="queue" aria-label="Transfers">
+    <section className={compact ? "queue compact" : "queue"} aria-label="Transfers" data-user-expanded={userExpanded.current ? "true" : "false"}>
       <header>
-        <button type="button" className="collapse" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <button type="button" className="collapse" aria-expanded={open} onClick={() => setOpen((value) => {
+          const next = !value;
+          userExpanded.current = next;
+          return next;
+        })}>
           <ChevronDown size={14} style={{ transform: open ? "none" : "rotate(-90deg)" }} /> Transfers
         </button>
         <span>{visible.length}</span>
@@ -113,8 +143,10 @@ export function Queue({
         return (
           <div className="job" key={job.id}>
             <div className="job-main">
-              <strong title={job.remote_path}>{job.remote_path}</strong>
+              <strong title={transferFileName(job.remote_path)}>{transferFileName(job.remote_path)}</strong>
               <div className="meta">
+                <span className="job-folder">{transferFolderLabel(job.remote_path)}</span>
+                {" · "}
                 <span className={`pill ${secure ? "finishing" : job.status}`}>{transferStatus(job)}</span>
                 {extraError(job)}
                 {" · "}

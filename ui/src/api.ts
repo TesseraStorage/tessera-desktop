@@ -662,7 +662,9 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       return driveStatus as T;
     case "drive_open":
     case "host_os":
-      return (cmd === "host_os" ? "linux" : undefined) as T;
+      return (cmd === "host_os"
+        ? ((typeof sessionStorage !== "undefined" && sessionStorage.getItem("tessera-e2e-os")) || "linux")
+        : undefined) as T;
     case "settings_get":
       return readSavedSettings() as T;
     case "ensure_thumbs":
