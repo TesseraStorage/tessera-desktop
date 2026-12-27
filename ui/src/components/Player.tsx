@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Maximize, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
-import { enterVideoFullscreen, restoreAppWindow } from "../fullscreen";
+import { dismissViewer, enterVideoFullscreen, restoreAppWindow } from "../fullscreen";
 import { shown } from "../plain";
 import { Tip } from "./Tip";
 import type { PlayInfo } from "../types";
@@ -121,7 +121,7 @@ export function Player({ info, onClose, nav }: { info: PlayInfo; onClose: () => 
   }
 
   async function close() {
-    onClose();
+    await dismissViewer(onClose);
   }
 
   useEffect(() => {
