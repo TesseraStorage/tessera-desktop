@@ -97,6 +97,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [renameBusy, setRenameBusy] = useState(false);
   const renameInput = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
   const [focusIndex, setFocusIndex] = useState(0);
   const pendingFocus = useRef<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; path: string | null } | null>(null);
@@ -862,8 +863,59 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       setMarquee(null);
     };
     window.addEventListener("mouseup", stop);
-    return () => window.removeEventListener("mouseup", stop);
+    const clearDrag = () => {
+      window.setTimeout(() => {
+        marqueeDragged.current = false;
+      }, 0);
+    };
+    window.addEventListener("mouseup", clearDrag);
+    return () => {
+      window.removeEventListener("mouseup", stop);
+      window.removeEventListener("mouseup", clearDrag);
+    };
   }, []);
+
+  useEffect(() => {
+    const pane = paneRef.current;
+    const content = contentRef.current;
+    if (!pane || !content) return;
+    const apply = () => {
+      const overlays = [".pane-status", ".selection-bar", ".queue"]
+        .map((selector) => pane.querySelector(selector))
+        .filter((node): node is Element => node !== null);
+      let pad = 24;
+      const paneBottom = pane.getBoundingClientRect().bottom;
+      for (const node of overlays) {
+        pad = Math.max(pad, paneBottom - node.getBoundingClientRect().top + 12);
+      }
+      content.style.paddingBottom = `${Math.ceil(pad)}px`;
+      const queue = pane.querySelector<HTMLElement>(".queue");
+      const banner = pane.querySelector<HTMLElement>(".pane-status");
+      const selection = pane.querySelector<HTMLElement>(".selection-bar");
+      if (selection) selection.style.bottom = "8px";
+      if (banner) {
+        const bannerBottom = selection ? paneBottom - selection.getBoundingClientRect().top + 6 : 8;
+        banner.style.bottom = `${Math.ceil(bannerBottom)}px`;
+      }
+      if (queue) {
+        let bottom = 8;
+        if (selection) bottom = Math.max(bottom, paneBottom - selection.getBoundingClientRect().top + 6);
+        if (banner) bottom = Math.max(bottom, paneBottom - banner.getBoundingClientRect().top + 6);
+        queue.style.bottom = `${Math.ceil(bottom)}px`;
+        queue.style.maxHeight = "40px";
+      }
+    };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(pane);
+    observer.observe(content);
+    const mutations = new MutationObserver(apply);
+    mutations.observe(pane, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      mutations.disconnect();
+    };
+  }, [selected.length, jobs.length, gateText, activity, error, showPanel]);
 
   useEffect(() => {
     const onMenu = (event: Event) => {
@@ -1036,7 +1088,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         </div>
       </div>
       <div className={`browser${showPanel ? " details-open" : ""}${narrow ? " narrow" : ""}`}>
-      <div className="pane">
+      <div className="pane" ref={paneRef}>
       {(gateText || activity || error) && (
         <div className="pane-status">
           {gateText && (

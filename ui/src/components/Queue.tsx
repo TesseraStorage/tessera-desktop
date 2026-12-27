@@ -45,7 +45,8 @@ export function Queue({
   jobs: Job[];
   onAction: (id: string, action: string) => void;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => typeof window === "undefined" || window.innerHeight > 640);
+  const [compact, setCompact] = useState(() => typeof window !== "undefined" && window.innerHeight <= 640);
   const [mapId, setMapId] = useState<string | null>(null);
   const [places, setPlaces] = useState<MapPlace[]>([]);
   const [home] = useState<HomePoint | null>(() => homePoint());
@@ -56,6 +57,24 @@ export function Queue({
   useEffect(() => {
     if (mapId && !jobs.some((job) => job.id === mapId)) setMapId(null);
   }, [jobs, mapId]);
+
+  useEffect(() => {
+    const pane = document.querySelector(".pane");
+    if (!pane) return;
+    const apply = () => {
+      const tight = pane.clientHeight < 520 || window.innerHeight <= 640;
+      setCompact(tight);
+      if (tight) setOpen(false);
+    };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(pane);
+    window.addEventListener("resize", apply);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", apply);
+    };
+  }, []);
 
   useEffect(() => {
     if (!mapId) return;
@@ -96,7 +115,7 @@ export function Queue({
 
   if (visible.length === 0 && !mapped) return null;
   return (
-    <section className="queue" aria-label="Transfers">
+    <section className={compact ? "queue compact" : "queue"} aria-label="Transfers">
       <header>
         <button type="button" className="collapse" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
           <ChevronDown size={14} style={{ transform: open ? "none" : "rotate(-90deg)" }} /> Transfers

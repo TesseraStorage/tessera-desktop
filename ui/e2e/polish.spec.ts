@@ -169,5 +169,58 @@ async function expectQueueClearOfDetails(page: Page) {
   expect(queueBox && detailsBox).toBeTruthy();
   if (!queueBox || !detailsBox) return;
   expect(await boxesOverlap(queueBox, detailsBox)).toBe(false);
-  expect(queueBox.x + queueBox.width).toBeLessThanOrEqual(detailsBox.x + 1);
+  const stacked = detailsBox.y >= queueBox.y + queueBox.height - 1;
+  if (stacked) {
+    expect(queueBox.y + queueBox.height).toBeLessThanOrEqual(detailsBox.y + 1);
+  } else {
+    expect(queueBox.x + queueBox.width).toBeLessThanOrEqual(detailsBox.x + 1);
+  }
 }
+
+test("at 880x600 Transfers stays clear of Details, the first file row, the banner, and the selection bar", async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 600 });
+  await signIn(page);
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraShowFolder?: () => void }).__tesseraShowFolder?.();
+  });
+  await page.getByRole("button", { name: "harbor.mp4" }).click();
+  const details = page.getByRole("complementary", { name: "Details" });
+  await expect(details).toBeVisible();
+  await expect(details.getByRole("button", { name: "Rename" })).toBeVisible();
+  await expect(page.locator(".queue")).toBeVisible();
+  await expect(page.getByRole("toolbar", { name: "Selection" })).toBeVisible();
+  await expect(page.locator(".pane-status .banner")).toBeVisible();
+
+  const queueBox = await page.locator(".queue").boundingBox();
+  const detailsBox = await details.boundingBox();
+  const tileBox = await page.locator(".tile").first().boundingBox();
+  const bannerBox = await page.locator(".pane-status .banner").boundingBox();
+  const selectionBox = await page.getByRole("toolbar", { name: "Selection" }).boundingBox();
+  expect(queueBox && detailsBox && tileBox && bannerBox && selectionBox).toBeTruthy();
+  if (!queueBox || !detailsBox || !tileBox || !bannerBox || !selectionBox) return;
+
+  expect(await boxesOverlap(queueBox, detailsBox)).toBe(false);
+  expect(queueBox.y + queueBox.height).toBeLessThanOrEqual(detailsBox.y + 1);
+  expect(await boxesOverlap(queueBox, tileBox)).toBe(false);
+  expect(queueBox.y).toBeGreaterThan(tileBox.y + tileBox.height - 1);
+  expect(await boxesOverlap(queueBox, bannerBox)).toBe(false);
+  expect(await boxesOverlap(queueBox, selectionBox)).toBe(false);
+  await expect(details.getByRole("button", { name: "Rename" })).toBeVisible();
+  await page.screenshot({ path: `${shots}/files-880x600-polish.png` });
+});
+
+test("releasing a marquee outside the file area does not swallow the next click", async ({ page }) => {
+  await signIn(page);
+  const content = page.locator(".content");
+  const box = await content.boundingBox();
+  expect(box).toBeTruthy();
+  if (!box) return;
+  await page.mouse.move(box.x + 12, box.y + box.height - 16);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 20, box.y + 20, { steps: 6 });
+  await page.mouse.move(20, 20);
+  await page.mouse.up();
+  await page.getByRole("button", { name: "harbor.mp4" }).click();
+  await expect(page.getByRole("toolbar", { name: "Selection" })).toContainText("1 selected");
+  await expect(page.getByRole("complementary", { name: "Details" })).toContainText("harbor.mp4");
+});
