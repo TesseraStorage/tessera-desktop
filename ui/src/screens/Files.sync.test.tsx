@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openFolder } from "../library";
+import { resetFilesPrefs } from "../filesPrefs";
+import { openFolder, resetFolderHistory } from "../library";
 import type { Entry, Settings } from "../types";
 import { FilesScreen } from "./Files";
 
@@ -134,6 +135,8 @@ async function allowFocusRefresh() {
 
 describe("Files sync indicator and refresh triggers", () => {
   beforeEach(() => {
+    resetFolderHistory();
+    resetFilesPrefs();
     openFolder("");
     browse.mockReset();
     invoke.mockReset();

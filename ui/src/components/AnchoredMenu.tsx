@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { holdWindowFullscreen } from "../fullscreen";
+import { clampMenuPlace, menuItems, moveMenuFocus } from "../menuPlace";
 
 /** A menu drawn over the page, anchored to a button, so a scrolling pane cannot clip it. */
 export function AnchoredMenu({
@@ -14,17 +15,19 @@ export function AnchoredMenu({
   onClose: () => void;
   children: ReactNode;
 }) {
-  const [place, setPlace] = useState<{ top: number; left: number; right: number } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ top: number; left: number } | null>(null);
 
   useLayoutEffect(() => {
     if (!anchor) return;
     const measure = () => {
       const rect = anchor.getBoundingClientRect();
-      setPlace({
-        top: rect.bottom + 6,
-        left: rect.left,
-        right: window.innerWidth - rect.right,
-      });
+      const menu = menuRef.current;
+      const width = menu?.offsetWidth ?? 188;
+      const height = menu?.offsetHeight ?? 0;
+      const rawLeft = align === "right" ? rect.right - width : rect.left;
+      const next = clampMenuPlace(rawLeft, rect.bottom + 6, width, height, window.innerWidth, window.innerHeight);
+      setPlace((current) => (current && current.top === next.top && current.left === next.left ? current : { top: next.top, left: next.left }));
     };
     measure();
     window.addEventListener("resize", measure);
@@ -33,7 +36,12 @@ export function AnchoredMenu({
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);
     };
-  }, [anchor]);
+  }, [anchor, align, place]);
+
+  useEffect(() => {
+    const first = menuItems(menuRef.current)[0];
+    first?.focus();
+  }, [place]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -42,6 +50,19 @@ export function AnchoredMenu({
         event.stopImmediatePropagation();
         void holdWindowFullscreen();
         onClose();
+        return;
+      }
+      if (event.key === "Enter" || event.key === " ") {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && menuRef.current?.contains(active) && active.getAttribute("role") === "menuitem") {
+          event.preventDefault();
+          active.click();
+        }
+        return;
+      }
+      if (moveMenuFocus(menuRef.current, event.key)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -53,12 +74,12 @@ export function AnchoredMenu({
     <>
       <button className="menu-backdrop" aria-label="Close menu" onClick={onClose} />
       <div
+        ref={menuRef}
         className="menu"
         role="menu"
         style={{
           top: place.top,
-          left: align === "left" ? place.left : undefined,
-          right: align === "right" ? place.right : undefined,
+          left: place.left,
         }}
       >
         {children}

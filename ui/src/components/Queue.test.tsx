@@ -67,6 +67,13 @@ describe("Queue upload map", () => {
     expect(screen.queryByText(/memory|cache|sqlite|job id/i)).toBeNull();
   });
 
+  it("shows a clean file name and folder instead of a slash path", () => {
+    render(<Queue jobs={[uploadJob({ remote_path: "holiday/clip2.webm" })]} onAction={() => undefined} />);
+    expect(screen.getByText("clip2.webm")).toBeTruthy();
+    expect(screen.getByText("holiday")).toBeTruthy();
+    expect(screen.queryByText("holiday/clip2.webm")).toBeNull();
+  });
+
   it("does not keep polling a finished upload that has no places", async () => {
     vi.useFakeTimers();
     render(

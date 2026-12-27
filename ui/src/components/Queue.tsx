@@ -9,6 +9,7 @@ import { homePoint, type HomePoint } from "../here";
 import { plainTransferError } from "../moveCopy";
 import { transferStatus } from "../transferStatus";
 import { visibleTransfers } from "../transfers";
+import { transferFileName, transferFolderLabel } from "../transferPlace";
 import { WorldMap, type MapPlace } from "./WorldMap";
 import type { Job } from "../types";
 
@@ -34,8 +35,7 @@ function finished(job: Job): boolean {
 }
 
 function fileName(path: string): string {
-  const parts = path.split(/[/\\]/);
-  return parts[parts.length - 1] || path;
+  return transferFileName(path);
 }
 
 export function Queue({
@@ -113,8 +113,10 @@ export function Queue({
         return (
           <div className="job" key={job.id}>
             <div className="job-main">
-              <strong title={job.remote_path}>{job.remote_path}</strong>
+              <strong title={transferFileName(job.remote_path)}>{transferFileName(job.remote_path)}</strong>
               <div className="meta">
+                <span className="job-folder">{transferFolderLabel(job.remote_path)}</span>
+                {" · "}
                 <span className={`pill ${secure ? "finishing" : job.status}`}>{transferStatus(job)}</span>
                 {extraError(job)}
                 {" · "}

@@ -50,6 +50,9 @@ export function Viewer({
       if (event.key === "Escape") {
         event.preventDefault();
         void dismissViewer(onClose);
+      } else if ((event.key === " " || event.code === "Space") && entry?.media === "image") {
+        event.preventDefault();
+        void dismissViewer(onClose);
       } else if (event.key === "ArrowLeft" && index > 0) {
         event.preventDefault();
         onIndex(index - 1);
@@ -60,7 +63,7 @@ export function Viewer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [index, items.length, onClose, onIndex]);
+  }, [entry, index, items.length, onClose, onIndex]);
 
   if (!entry) return null;
   const image = entry.media === "image";

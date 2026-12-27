@@ -173,12 +173,7 @@ export function SyncScreen({
             return (
             <li key={row.id} className="sync-card">
               <div className="sync-copy">
-                <strong>{folderName(row.local_path)}</strong>
-                {row.local_path !== folderName(row.local_path) && (
-                  <p className="lede sync-path" title={row.local_path}>
-                    {row.local_path}
-                  </p>
-                )}
+                <strong title={row.local_path}>{folderName(row.local_path)}</strong>
                 <p className="lede">
                   {modeLabel(row.mode)} with {row.remote_name}
                 </p>

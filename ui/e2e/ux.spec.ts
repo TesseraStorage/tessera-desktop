@@ -156,8 +156,11 @@ test("a video folder upload does not list thumbnail saves", async ({ page }) => 
   await page.evaluate(() => {
     (window as unknown as { __tesseraShowFolder?: () => void }).__tesseraShowFolder?.();
   });
-  await expect(page.getByText("holiday/clip1.mp4")).toBeVisible();
-  await expect(page.getByText("holiday/clip2.webm")).toBeVisible();
+  await expect(page.locator(".queue").getByText("clip1.mp4", { exact: true })).toBeVisible();
+  await expect(page.locator(".queue").getByText("clip2.webm", { exact: true })).toBeVisible();
+  await expect(page.locator(".queue").getByText("holiday").first()).toBeVisible();
+  await expect(page.getByText("holiday/clip1.mp4")).toHaveCount(0);
+  await expect(page.getByText("holiday/clip2.webm")).toHaveCount(0);
   await expect(page.getByText(".tessera-thumbs")).toHaveCount(0);
   await expect(page.getByText("0093e1ceb050c584a3e1")).toHaveCount(0);
   await expect(page.locator(".queue header span").first()).toHaveText("2");

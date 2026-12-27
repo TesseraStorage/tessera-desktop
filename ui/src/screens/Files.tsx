@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
-import { ChevronDown, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, FolderInput, FolderPlus, LayoutGrid, List, Loader2, PanelRight, Play, Search, Trash2, X } from "lucide-react";
 import { browse, invoke, listenBulk, play, transfers, versions } from "../api";
 import { beginInternalDrag, endInternalDrag, internalDragBlocksUpload, INTERNAL_DRAG, MOVE_EVENT, pathsToMove, readDragPaths } from "../drag";
 import { collisionBody, collisionTitle, type MoveConflict } from "../moveCopy";
 import { FolderGlyph } from "../components/FolderGlyph";
-import { currentFolder, libraryChanged, openFolder, watchFolder } from "../library";
+import { canGoBack, canGoForward, currentFolder, goBack, goForward, libraryChanged, openFolder, watchFolder } from "../library";
 import { Overlay } from "../components/Overlay";
 import { holdWindowFullscreen } from "../fullscreen";
 import { foldersAboveFiles, listFolders, prefixAfterMove, prefixAfterRemoval } from "../folders";
 import { activityLabel, mergeBack, moveResult, plainNotice, trashResult, withoutPaths, type BulkReport } from "../bulk";
 import { AnchoredMenu } from "../components/AnchoredMenu";
+import { ContextMenu } from "../components/ContextMenu";
 import { Choice } from "../components/Choice";
 import { Tip } from "../components/Tip";
 import { shortPlace } from "../place";
@@ -25,6 +26,8 @@ import { browseResultIsCurrent, entriesAfterFailure, filesHeaderSync, filesLoadE
 import { parentFolderLabel } from "../searchPlace";
 import { destPathForRename, renameNameError, renameSelection } from "../rename";
 import { nextFocusIndex } from "../virtual";
+import { readFilesSort, readFilesView, saveFilesSort, saveFilesView } from "../filesPrefs";
+import { rectsIntersect } from "../marquee";
 import { useVirtualFiles } from "../useVirtualFiles";
 import type { Account, Entry, Job, Settings, Version } from "../types";
 
@@ -50,9 +53,26 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     setQuery("");
     setPrefixState(currentFolder());
     setSelected([]);
+    setHistoryTick((value) => value + 1);
   }), []);
-  const [sort, setSort] = useState("name");
-  const [view, setView] = useState<"grid" | "list">("grid");
+  const [sort, setSort] = useState(readFilesSort);
+  const [view, setView] = useState<"grid" | "list">(readFilesView);
+  const [mod, setMod] = useState("Ctrl");
+  const [mac, setMac] = useState(false);
+  const [historyTick, setHistoryTick] = useState(0);
+  useEffect(() => {
+    saveFilesView(view);
+  }, [view]);
+  useEffect(() => {
+    saveFilesSort(sort);
+  }, [sort]);
+  useEffect(() => {
+    void invoke<string>("host_os").then((os) => {
+      const apple = os === "macos";
+      setMac(apple);
+      setMod(apple ? "⌘" : "Ctrl");
+    }).catch(() => undefined);
+  }, []);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -82,8 +102,10 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   const [menu, setMenu] = useState<{ x: number; y: number; path: string | null } | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const uploadMenuAnchor = useRef<HTMLButtonElement>(null);
-  const [detailsReady, setDetailsReady] = useState(false);
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches);
+  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const marqueeStart = useRef<{ x: number; y: number; active: boolean } | null>(null);
+  const marqueeDragged = useRef(false);
   const [activity, setActivity] = useState<{ label: string; done: number; total: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [refreshSlow, setRefreshSlow] = useState(false);
@@ -333,7 +355,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement;
+      const target = event.target instanceof Element ? event.target : document.body;
       if (event.key === "Escape") {
         const openLayer = document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop");
         const busy = menu !== null || naming || moving || uploadOpen || viewer !== null || renaming !== null || openLayer !== null;
@@ -352,16 +374,38 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         if (closeDetails) setDetails(false);
         return;
       }
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
       if (viewer !== null) return;
       const modalOpen = menu !== null || naming || moving || uploadOpen || viewer !== null
         || collision !== null
         || renaming !== null
         || document.querySelector(".menu-backdrop, .overlay, .viewer-backdrop") !== null;
       if (modalOpen) return;
+      const historyBack = mac ? event.metaKey && event.key === "[" : event.altKey && event.key === "ArrowLeft";
+      const historyForward = mac ? event.metaKey && event.key === "]" : event.altKey && event.key === "ArrowRight";
+      if (historyBack) {
+        event.preventDefault();
+        goBack();
+        return;
+      }
+      if (historyForward) {
+        event.preventDefault();
+        goForward();
+        return;
+      }
       if (event.key === "F2" && selected.length === 1 && selectedEntry) {
         event.preventDefault();
         beginRename(selectedEntry);
+        return;
+      }
+      if ((event.key === " " || event.code === "Space") && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const onControl = Boolean(target.closest("button, a, [role='menuitem']")) && !target.closest(".tile, .list-row");
+        if (onControl) return;
+        const entry = selectedEntry ?? (selected.length === 0 && entries ? entries[focusIndex] : undefined);
+        if (!entry || (selected.length > 1)) return;
+        event.preventDefault();
+        if (isMedia(entry)) void openEntry(entry);
+        else setDetails(!detailsShown(settings));
         return;
       }
       if (entries && entries.length > 0 && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
@@ -375,7 +419,11 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           key: event.key,
           view,
         });
-        moveFocus(next);
+        if (event.shiftKey && (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End")) {
+          moveFocusRange(next);
+        } else {
+          moveFocus(next);
+        }
         return;
       }
       if (event.key === "/" || ((event.metaKey || event.ctrlKey) && (event.key === "f" || event.key === "k"))) {
@@ -386,8 +434,12 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         event.preventDefault();
         setSelected(entries.map((entry) => entry.path));
       }
-      if (event.key === "Delete" || event.key === "Backspace") {
-        if (selected.length) trash(selected);
+      const trashKey = event.key === "Delete" || (mac && event.metaKey && event.key === "Backspace");
+      if (trashKey) {
+        if (selected.length) {
+          event.preventDefault();
+          trash(selected);
+        }
       }
       if ((event.metaKey || event.ctrlKey) && event.key === "1") setView("list");
       if ((event.metaKey || event.ctrlKey) && event.key === "2") setView("grid");
@@ -638,6 +690,19 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     virtual.scrollToIndex(next);
   }
 
+  function moveFocusRange(next: number) {
+    const list = entries ?? [];
+    if (!list[next]) return;
+    const startPath = anchor.current ?? list[focusIndex]?.path ?? list[next].path;
+    const start = list.findIndex((entry) => entry.path === startPath);
+    const from = start >= 0 ? start : next;
+    const [lo, hi] = from < next ? [from, next] : [next, from];
+    setFocusIndex(next);
+    setSelected(list.slice(lo, hi + 1).map((entry) => entry.path));
+    pendingFocus.current = next;
+    virtual.scrollToIndex(next);
+  }
+
   function selectAt(path: string, event: MouseEvent) {
     if (event.button !== 0) return;
     const paths = (entries ?? []).map((entry) => entry.path);
@@ -777,16 +842,6 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
   }
 
   useEffect(() => {
-    if (selected.length !== 1) {
-      setDetailsReady(false);
-      return;
-    }
-    setDetailsReady(false);
-    const timer = window.setTimeout(() => setDetailsReady(true), 300);
-    return () => window.clearTimeout(timer);
-  }, [selected]);
-
-  useEffect(() => {
     if (!moving) return;
     let cancel = false;
     listFolders(selected)
@@ -800,6 +855,32 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       cancel = true;
     };
   }, [moving, selected]);
+
+  useEffect(() => {
+    const stop = () => {
+      marqueeStart.current = null;
+      setMarquee(null);
+    };
+    window.addEventListener("mouseup", stop);
+    return () => window.removeEventListener("mouseup", stop);
+  }, []);
+
+  useEffect(() => {
+    const onMenu = (event: Event) => {
+      const action = (event as CustomEvent<string>).detail;
+      if (action === "search") document.getElementById("search")?.focus();
+      if (action === "list") setView("list");
+      if (action === "grid") setView("grid");
+      if (action === "new-folder") {
+        setFolderName("");
+        setNaming(true);
+      }
+      if (action === "details") setDetails(!detailsShown(settings));
+      if (action === "upload") void invoke<string[]>("pick_upload").then(upload);
+    };
+    window.addEventListener("tessera-menu", onMenu);
+    return () => window.removeEventListener("tessera-menu", onMenu);
+  });
 
   useEffect(() => {
     const query = window.matchMedia("(max-width: 899px)");
@@ -851,6 +932,14 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
     <>
       <div className="toolbar">
         <div className="toolbar-lead">
+          <div className="history-nav" data-history={historyTick}>
+            <button type="button" className="icon-btn" aria-label="Back" title="Back" disabled={!canGoBack()} onClick={() => goBack()}>
+              <ChevronLeft size={16} />
+            </button>
+            <button type="button" className="icon-btn" aria-label="Forward" title="Forward" disabled={!canGoForward()} onClick={() => goForward()}>
+              <ChevronRight size={16} />
+            </button>
+          </div>
           <Crumbs
             crumbs={[{ label: "Files", path: "" }, ...crumbs.map((part, index) => ({ label: part, path: crumbs.slice(0, index + 1).join("/") }))]}
             dropTarget={dropTarget}
@@ -873,7 +962,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         <label className="search-field">
           <Search size={14} />
           <input id="search" className="search" type="search" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <kbd>Ctrl K</kbd>
+          <kbd>{mod} K</kbd>
         </label>
         <button className="icon-btn" title={view === "grid" ? "List" : "Grid"} aria-label={view === "grid" ? "List" : "Grid"} onClick={() => setView(view === "grid" ? "list" : "grid")}>
           {view === "grid" ? <List size={16} /> : <LayoutGrid size={16} />}
@@ -886,7 +975,9 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
             { value: "size", label: "Size" },
             { value: "updated", label: "Date" },
           ]}
-          onChange={setSort}
+          onChange={(value) => {
+            if (value === "name" || value === "size" || value === "updated") setSort(value);
+          }}
         />
         <Tip text={narrow && selected.length !== 1 ? "Select one item to see details." : "Details"}>
           <button
@@ -946,13 +1037,82 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       </div>
       <div className={`browser${showPanel ? " details-open" : ""}${narrow ? " narrow" : ""}`}>
       <div className="pane">
+      {(gateText || activity || error || loadingCopy) && (
+        <div className="pane-status">
+          {gateText && (
+            <div className="banner" role="status">
+              <p>{gateText}</p>
+              <button className="btn" onClick={() => invoke("open_dashboard")}>Top up</button>
+            </div>
+          )}
+          {activity && (
+            <div className="banner progress" role="status">
+              <Loader2 size={16} className="spin" />
+              <p>{activityLabel(activity.label, activity.done, activity.total)}</p>
+            </div>
+          )}
+          {error && (
+            <div className="banner" role="alert">
+              <p>{error}</p>
+              <button className="btn" type="button" onClick={retryLoad}>Retry</button>
+            </div>
+          )}
+          {loadingCopy && (
+            <p className="lede pane-loading" role="status">{loadingCopy}</p>
+          )}
+        </div>
+      )}
       <div
         ref={contentRef}
         className={dropping ? "content drop" : "content"}
         onContextMenu={(event) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, path: null }); }}
         onDragOver={(event) => { if (!isOsFileDrag(event)) return; event.preventDefault(); setDropping(true); setDropTarget(readDropFolder(event.target as Element)); }}
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }}
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          const el = event.target as HTMLElement;
+          if (el.closest(".tile, .list-row, button, a, input, select, .banner, .pane-status")) return;
+          marqueeDragged.current = false;
+          marqueeStart.current = { x: event.clientX, y: event.clientY, active: false };
+        }}
+        onMouseMove={(event) => {
+          const start = marqueeStart.current;
+          const scroller = contentRef.current;
+          if (!start || !scroller) return;
+          if (!start.active && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+          start.active = true;
+          marqueeDragged.current = true;
+          const rect = scroller.getBoundingClientRect();
+          setMarquee({
+            x1: start.x - rect.left + scroller.scrollLeft,
+            y1: start.y - rect.top + scroller.scrollTop,
+            x2: event.clientX - rect.left + scroller.scrollLeft,
+            y2: event.clientY - rect.top + scroller.scrollTop,
+          });
+          const box = {
+            left: Math.min(start.x, event.clientX),
+            top: Math.min(start.y, event.clientY),
+            right: Math.max(start.x, event.clientX),
+            bottom: Math.max(start.y, event.clientY),
+          };
+          const hits = [...scroller.querySelectorAll<HTMLElement>(".tile, .list-row")]
+            .filter((node) => {
+              const item = node.getBoundingClientRect();
+              return rectsIntersect(box, { left: item.left, top: item.top, right: item.right, bottom: item.bottom });
+            })
+            .map((node) => Number(node.getAttribute("data-file-index")))
+            .filter((index) => Number.isInteger(index) && index >= 0);
+          setSelected(hits.map((index) => entries?.[index]?.path).filter((path): path is string => !!path));
+        }}
+        onMouseUp={() => {
+          marqueeStart.current = null;
+          setMarquee(null);
+        }}
         onClick={(event) => {
+          if (marqueeDragged.current) {
+            marqueeDragged.current = false;
+            return;
+          }
           const el = event.target as HTMLElement;
           if (!el.closest(".tile, .list-row, button, a, input, select")) setSelected([]);
         }}
@@ -970,26 +1130,16 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           takeFileDrop(osFilePaths(event), uploadFolderForDrop(hovered, prefix));
         }}
       >
-        {gateText && (
-          <div className="banner" role="status">
-            <p>{gateText}</p>
-            <button className="btn" onClick={() => invoke("open_dashboard")}>Top up</button>
-          </div>
-        )}
-        {activity && (
-          <div className="banner progress" role="status">
-            <Loader2 size={16} className="spin" />
-            <p>{activityLabel(activity.label, activity.done, activity.total)}</p>
-          </div>
-        )}
-        {error && (
-          <div className="banner" role="alert">
-            <p>{error}</p>
-            <button className="btn" type="button" onClick={retryLoad}>Retry</button>
-          </div>
-        )}
-        {loadingCopy && (
-          <p className="lede">{loadingCopy}</p>
+        {marquee && (
+          <div
+            className="marquee"
+            style={{
+              left: Math.min(marquee.x1, marquee.x2),
+              top: Math.min(marquee.y1, marquee.y2),
+              width: Math.abs(marquee.x2 - marquee.x1),
+              height: Math.abs(marquee.y2 - marquee.y1),
+            }}
+          />
         )}
         {entries?.length === 0 && !activity && !loadingCopy && !error && (
           <div className="empty">
@@ -1023,7 +1173,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
                   )}
                   {entry.entry_kind !== "folder" && <span className="type-badge">{typeLabel(entry)}</span>}
                 </div>
-                <strong>{entry.name}</strong>
+                <strong title={entry.name}>{entry.name}</strong>
                 {searching && <SearchPlace path={entry.path} />}
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)} · {formatDay(entry.updated)}</span>
               </button>
@@ -1042,7 +1192,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
                 <span className={selected.includes(entry.path) ? "tick on" : "tick"} role="checkbox" tabIndex={-1} aria-checked={selected.includes(entry.path)} aria-label={`Select ${entry.name}`} onClick={(event) => toggleCheck(entry.path, event)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleCheck(entry.path, event as unknown as MouseEvent); } }} />
                 <span className={entry.entry_kind === "folder" ? "list-thumb folder-mark" : "list-thumb"}>{entry.sha256 && thumbs[entry.sha256] ? <img src={thumbs[entry.sha256]} alt="" /> : <Glyph entry={entry} />}</span>
                 <span className="list-name">
-                  <strong>{entry.name}</strong>
+                  <strong title={entry.name}>{entry.name}</strong>
                   {searching && <SearchPlace path={entry.path} />}
                 </span>
                 <span className="meta">{entry.entry_kind === "folder" ? (entry.size > 0 ? formatBytes(entry.size) : "Empty") : formatBytes(entry.size)}</span>
@@ -1073,7 +1223,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       )}
       </div>
       {showPanel && (
-        <aside className={detailsReady || !selectedEntry ? "inspector ready" : "inspector"} id="inspector" aria-label="Details">
+        <aside className="inspector ready" id="inspector" aria-label="Details">
           <div className="inspector-head">
             <Tip text="Close">
             <button type="button" className="icon-btn" aria-label="Close details" onClick={() => setDetails(false)}>
@@ -1094,12 +1244,11 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           <div className={selectedEntry.entry_kind === "folder" ? "inspector-preview folder-mark" : "inspector-preview"}>
             {selectedEntry.sha256 && thumbs[selectedEntry.sha256] ? <img src={thumbs[selectedEntry.sha256]} alt="" /> : <Glyph entry={selectedEntry} />}
           </div>
-          <h2>{selectedEntry.name}</h2>
+          <h2 title={selectedEntry.name}>{selectedEntry.name}</h2>
           <dl>
             <dt>Size</dt><dd>{selectedEntry.entry_kind === "folder" ? (selectedEntry.size > 0 ? formatBytes(selectedEntry.size) : "Empty") : formatBytes(selectedEntry.size)}</dd>
             <dt>Type</dt><dd>{typeLabel(selectedEntry)}</dd>
             <dt>Modified</dt><dd>{formatRelative(selectedEntry.updated)} · {formatWhen(selectedEntry.updated)}</dd>
-            {selectedEntry.entry_kind === "file" && <><dt>File fingerprint</dt><dd className="sha">{selectedEntry.sha256 || "—"}</dd></>}
           </dl>
           {selectedEntry.entry_kind === "folder" && <p className="legal">Includes everything inside this folder.</p>}
           <div className="inspector-actions">
@@ -1129,9 +1278,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
         />
       )}
       {menu && (
-        <>
-        <button className="menu-backdrop" aria-label="Close menu" onClick={() => setMenu(null)} />
-        <div className="menu" style={{ left: menu.x, top: menu.y }} role="menu">
+        <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
           {!menu.path && selected.length === 0 && <button role="menuitem" onClick={() => { setMenu(null); setFolderName(""); setNaming(true); }}>New folder</button>}
           {menuEntry?.entry_kind === "file" && (
             <button role="menuitem" onClick={() => { setSelected([menuEntry.path]); setDetails(true); setMenu(null); }}>Details</button>
@@ -1142,8 +1289,7 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           {menu.path && <button role="menuitem" onClick={() => download(menuPaths)}>Download</button>}
           {menu.path && <button role="menuitem" onClick={() => { setDestPath(""); setMoving(true); setMenu(null); }}>Move</button>}
           {menu.path && <button role="menuitem" onClick={() => trash(menuPaths)}>Move to Trash</button>}
-        </div>
-        </>
+        </ContextMenu>
       )}
       {collision && (
         <Overlay labelledBy="move-collision-title" onClose={() => setCollision(null)}>

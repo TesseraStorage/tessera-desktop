@@ -1,6 +1,8 @@
 /** @vitest-environment jsdom */
 import { render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetFilesPrefs } from "../filesPrefs";
+import { resetFolderHistory } from "../library";
 import { FilesScreen } from "./Files";
 
 const browse = vi.fn();
@@ -27,6 +29,8 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 describe("Files catalog errors", () => {
   beforeEach(() => {
+    resetFolderHistory();
+    resetFilesPrefs();
     browse.mockReset();
     invoke.mockReset();
     browse.mockResolvedValue([]);

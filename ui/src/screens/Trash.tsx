@@ -105,6 +105,14 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
 
   return (
     <div className="content trash-page">
+      {emptying && (
+        <div className="pane-status">
+          <div className="banner progress" role="status">
+            <Loader2 size={16} className="spin" />
+            <p>{emptyingTrash(done, total)}</p>
+          </div>
+        </div>
+      )}
       <div className="sync-head">
         <div>
           <h1>Trash</h1>
@@ -114,12 +122,6 @@ export function TrashScreen({ onNotice }: { onNotice: (message: string) => void 
           {emptying ? <><Loader2 size={14} className="spin" /> Emptying Trash…</> : "Empty Trash"}
         </button>
       </div>
-      {emptying && (
-        <div className="banner progress" role="status">
-          <Loader2 size={16} className="spin" />
-          <p>{emptyingTrash(done, total)}</p>
-        </div>
-      )}
       {entries.length === 0 && !emptying && <div className="empty"><div><h2>Trash is empty</h2><p>Files stay in Trash until you delete them permanently.</p></div></div>}
       <div className="list trash-list">
         {entries.map((entry) => (
