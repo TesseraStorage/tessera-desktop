@@ -160,7 +160,7 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
           onDragLeave={(event) => leftRow(event, node.path)}
           onDrop={(event) => onDrop(event, node.path)}
         >
-          <span className="tree-chevron">
+          <span className="tree-chevron" aria-hidden={hasChildren ? undefined : true}>
             {hasChildren ? (
               <button
                 type="button"
