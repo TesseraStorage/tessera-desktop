@@ -44,8 +44,6 @@ test("search results show the parent folder and opening a folder clears search",
 
   await page.getByPlaceholder("Search").fill("clip");
   await expect(page.getByRole("button", { name: "clip.mp4" })).toBeVisible();
-  const showFolders = page.getByRole("button", { name: "Show folders" });
-  if (await showFolders.count()) await showFolders.click();
   await page.getByRole("treeitem", { name: "Notes", exact: true }).click();
   await expect(page.getByPlaceholder("Search")).toHaveValue("");
   await expect(page.locator(".crumbs")).toContainText("Notes");
@@ -161,7 +159,6 @@ test("Tab still reaches a file after the virtualized list is scrolled", async ({
 
 test("arrow keys stay in the sidebar instead of jumping into the files", async ({ page }) => {
   await signIn(page);
-  await page.getByRole("button", { name: "Show folders" }).click();
   const notes = page.getByRole("treeitem", { name: "Notes", exact: true });
   await notes.focus();
   await expect(notes).toBeFocused();

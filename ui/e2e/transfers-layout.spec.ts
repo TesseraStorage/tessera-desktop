@@ -123,6 +123,58 @@ for (const size of sizes) {
   });
 }
 
+async function showMixedTransfers(page: Page) {
+  await page.evaluate(() => {
+    (window as unknown as { __tesseraShowMixedTransfers?: () => void }).__tesseraShowMixedTransfers?.();
+  });
+  await expect(page.locator(".queue")).toBeVisible({ timeout: 4000 });
+  await expect(page.locator(".queue header")).toContainText("7", { timeout: 4000 });
+}
+
+for (const size of [{ width: 1000, height: 720 }, { width: 880, height: 600 }] as const) {
+  test(`expanded Transfers shows whole rows, equal bars, and full sizes at ${size.width}x${size.height}`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await signIn(page);
+    await showMixedTransfers(page);
+    await setExpanded(page, true);
+    await expect(page.locator(".queue .job")).toHaveCount(7);
+
+    const report = await page.locator(".queue").evaluate((card) => {
+      const list = card.querySelector(".queue-list");
+      const listBox = list?.getBoundingClientRect();
+      const rows = [...card.querySelectorAll(".job")].map((row) => {
+        const box = row.getBoundingClientRect();
+        const bar = row.querySelector(".bar")?.getBoundingClientRect();
+        const size = row.querySelector(".job-size");
+        return {
+          top: box.top,
+          bottom: box.bottom,
+          barWidth: bar?.width ?? 0,
+          sizeText: size?.textContent ?? "",
+          sizeTruncated: size ? size.scrollWidth > size.clientWidth + 1 : true,
+        };
+      });
+      const partial = listBox
+        ? rows.some((row) => row.top < listBox.bottom - 1 && row.bottom > listBox.bottom + 1)
+        : true;
+      const bars = rows.map((row) => row.barWidth).filter((width) => width > 0);
+      return {
+        partial,
+        barDelta: bars.length ? Math.max(...bars) - Math.min(...bars) : 0,
+        truncated: rows.filter((row) => row.sizeTruncated).map((row) => row.sizeText),
+        sizes: rows.map((row) => row.sizeText),
+      };
+    });
+
+    expect(report.partial, "partial row at list bottom").toBe(false);
+    expect(report.barDelta, "progress bar widths").toBeLessThanOrEqual(1);
+    expect(report.truncated, "truncated size text").toEqual([]);
+    expect(report.sizes.some((text) => text.includes(" of ") && text.includes("%"))).toBe(true);
+    await expect(page.locator(".queue .job-status", { hasText: "Securing on the network…" })).toBeVisible();
+    await expect(page.locator(".queue .job-size", { hasText: "293 KB of 1.9 MB" })).toBeVisible();
+  });
+}
+
 test("header sync status stays clear of Search at narrow widths", async ({ page }) => {
   await page.addInitScript(() => {
     sessionStorage.setItem("tessera-e2e-refresh-delay", "4000");

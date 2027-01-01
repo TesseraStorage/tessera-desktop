@@ -13,7 +13,6 @@ function treeRow(page: Page, name: string) {
 
 test("the sidebar folder tree opens, nests, and stays in step with moves", async ({ page }) => {
   await signIn(page);
-  await page.getByRole("button", { name: "Show folders" }).click();
   await expect(page.getByRole("tree", { name: "Folders" })).toBeVisible();
   await expect(page.getByRole("treeitem", { name: "Project files", exact: true })).toBeVisible();
   await expect(page.getByRole("treeitem", { name: "Notes", exact: true })).toBeVisible();
@@ -37,7 +36,7 @@ test("the sidebar folder tree opens, nests, and stays in step with moves", async
   const nestedX = await glyphX("2024");
   expect(Math.abs(notesX - projectX)).toBeLessThan(1);
   expect(projectX - filesX).toBeGreaterThan(12);
-  expect(Math.abs((nestedX - projectX) - 16)).toBeLessThan(2);
+  expect(Math.abs((nestedX - projectX) - (projectX - filesX))).toBeLessThan(1);
   const turned = await treeRow(page, "Project files").locator(".tree-disclosure svg").evaluate((node) => getComputedStyle(node).transform);
   expect(turned).not.toBe("none");
   await page.getByRole("treeitem", { name: "2024", exact: true }).click();
@@ -91,7 +90,6 @@ test("moving a file onto a folder that already has that name asks first", async 
     sessionStorage.setItem("tessera-e2e-collision", "1");
   });
   await signIn(page);
-  await page.getByRole("button", { name: "Show folders" }).click();
   const rootMovie = page.locator(".grid button.tile").filter({ has: page.getByText("harbor.mp4", { exact: true }) });
   await expect(rootMovie).toBeVisible();
   await rootMovie.dragTo(page.getByRole("treeitem", { name: "Movies", exact: true }));

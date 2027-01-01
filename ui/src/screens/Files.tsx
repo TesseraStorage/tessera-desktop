@@ -913,6 +913,17 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
           const floor = explicit ? 148 : 80;
           const room = Math.max(floor, pane.clientHeight - bottom - 16);
           queue.style.maxHeight = `${Math.min(Math.max(floor, available), room)}px`;
+          const list = queue.querySelector<HTMLElement>(".queue-list");
+          const row = list?.querySelector<HTMLElement>(".job");
+          if (list && row) {
+            list.style.maxHeight = "";
+            const rowHeight = row.getBoundingClientRect().height;
+            const visible = list.clientHeight;
+            if (rowHeight > 0 && visible > rowHeight) {
+              const whole = Math.floor(visible / rowHeight) * rowHeight;
+              if (whole >= rowHeight && whole < visible) list.style.maxHeight = `${whole}px`;
+            }
+          }
         }
       }
     };

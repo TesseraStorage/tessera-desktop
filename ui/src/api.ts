@@ -9,7 +9,9 @@ let showSecure = false;
 let showUploads = false;
 let showFolder = false;
 let showLargeUpload = false;
+let showMixedTransfers = false;
 let freshAccount = false;
+let sidebarTree = false;
 let manyCount = 0;
 let funded = false;
 let savedSettings: Settings = { theme: "light", thumbnails: "remote", parallel: 3, details: true, keep_running: false, start_at_login: false };
@@ -189,7 +191,9 @@ if (e2e && typeof sessionStorage !== "undefined") {
   fakeLatest = sessionStorage.getItem("tessera-e2e-latest") ?? "";
   showDownload = sessionStorage.getItem("tessera-e2e-download") === "1";
   freshAccount = sessionStorage.getItem("tessera-e2e-fresh") === "1";
+  sidebarTree = sessionStorage.getItem("tessera-e2e-sidebar-tree") === "1";
   showLargeUpload = sessionStorage.getItem("tessera-e2e-large-upload") === "1";
+  showMixedTransfers = sessionStorage.getItem("tessera-e2e-mixed-transfers") === "1";
   updateFailed = sessionStorage.getItem("tessera-e2e-update-error") === "1";
   refreshDelayMs = Number(sessionStorage.getItem("tessera-e2e-refresh-delay") ?? "0") || 0;
 }
@@ -206,7 +210,33 @@ function baseOf(path: string): string {
   return slash === -1 ? path : path.slice(slash + 1);
 }
 
+function sidebarCatalog(): Entry[] {
+  const folders = ["xmrslaves", "xmrslaves/dietpi", "xmrslaves/full", "xmrslaves/idc", "xmrslaves/state"];
+  return [
+    ...folders.map((path) => ({
+      name: path.split("/").pop() ?? path,
+      path,
+      entry_kind: "folder" as const,
+      size: 0,
+      updated: "2026-12-11T12:00:00Z",
+      version: 0,
+      media: "other" as const,
+    })),
+    {
+      name: "harbor.mp4",
+      path: "harbor.mp4",
+      entry_kind: "file" as const,
+      size: 48_000_000,
+      updated: "2026-12-05T18:12:00Z",
+      object_id: "vid",
+      version: 1,
+      media: "video_native" as const,
+    },
+  ];
+}
+
 function staticCatalog(): Entry[] {
+  if (sidebarTree) return sidebarCatalog();
   const rows: Entry[] = sample.map((entry) => ({ ...entry }));
   if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("tessera-e2e-collision") === "1") {
     rows.push(
@@ -468,6 +498,68 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       return undefined as T;
     case "transfers":
       if (freshAccount) return [] as T;
+      if (showMixedTransfers) {
+        const meg = 1024 * 1024;
+        return [
+          {
+            id: "mix-long",
+            direction: "upload" as const,
+            remote_path: "Project files/2024/very-long-archive-name-for-review.zip",
+            bytes_done: Math.round(1.4 * meg),
+            bytes_total: 80 * meg,
+            status: "running" as const,
+          },
+          {
+            id: "mix-done",
+            direction: "upload" as const,
+            remote_path: "notes-done.txt",
+            bytes_done: 2 * meg,
+            bytes_total: 2 * meg,
+            status: "done" as const,
+          },
+          {
+            id: "mix-failed",
+            direction: "upload" as const,
+            remote_path: "failed-copy.bin",
+            bytes_done: 293 * 1024,
+            bytes_total: Math.round(1.9 * meg),
+            status: "failed" as const,
+            error: "Didn't finish",
+          },
+          {
+            id: "mix-paused",
+            direction: "upload" as const,
+            remote_path: "paused-video.mp4",
+            bytes_done: 12 * meg,
+            bytes_total: 48 * meg,
+            status: "paused" as const,
+          },
+          {
+            id: "mix-secure",
+            direction: "upload" as const,
+            remote_path: "securing-now.zip",
+            bytes_done: 8 * meg,
+            bytes_total: 8 * meg,
+            status: "finishing" as const,
+          },
+          {
+            id: "mix-run",
+            direction: "download" as const,
+            remote_path: "download-now.iso",
+            bytes_done: 20 * meg,
+            bytes_total: 64 * meg,
+            status: "running" as const,
+          },
+          {
+            id: "mix-wait",
+            direction: "upload" as const,
+            remote_path: "waiting-next.pdf",
+            bytes_done: 0,
+            bytes_total: 4 * meg,
+            status: "queued" as const,
+          },
+        ] as T;
+      }
       if (showLargeUpload) {
         return [{
           id: "big-1",
@@ -778,6 +870,7 @@ if (e2e && typeof window !== "undefined") {
     __tesseraShowDone?: () => void;
     __tesseraShowFolder?: () => void;
     __tesseraShowLargeUpload?: () => void;
+    __tesseraShowMixedTransfers?: () => void;
     __tesseraFresh?: () => void;
     __tesseraMany?: (count: number) => void;
     __tesseraFunded?: () => void;
@@ -867,6 +960,9 @@ if (e2e && typeof window !== "undefined") {
   };
   hook.__tesseraShowLargeUpload = () => {
     showLargeUpload = true;
+  };
+  hook.__tesseraShowMixedTransfers = () => {
+    showMixedTransfers = true;
   };
   hook.__tesseraFresh = () => {
     freshAccount = true;

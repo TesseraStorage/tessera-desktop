@@ -150,15 +150,14 @@ export function Queue({
               <div className="job" key={job.id}>
                 <div className="job-main">
                   <strong title={job.remote_path}>{name}</strong>
-                  <div className="job-progress">
+                  <div className="job-progress" title={[folder !== "Files" ? folder : "", transferStatus(job), transferProgress(job)].filter(Boolean).join(" · ")}>
                     {folder !== "Files" ? <span className="job-folder">{folder}</span> : null}
-                    {folder !== "Files" ? " · " : null}
-                    <span>{transferStatus(job)}</span>
-                    {extraError(job)}
-                    {" · "}
+                    {folder !== "Files" ? <span aria-hidden="true">·</span> : null}
+                    <span className="job-status">{transferStatus(job)}{extraError(job)}</span>
+                    <span aria-hidden="true">·</span>
                     <span className="job-size">{transferProgress(job)}</span>
                   </div>
-                  {job.status !== "cancelled" && <div className="bar"><i style={{ width: `${bar}%` }} /></div>}
+                  <div className="bar">{job.status !== "cancelled" ? <i style={{ width: `${bar}%` }} /> : null}</div>
                 </div>
                 <div className="job-actions">
                   {!syncRow && (job.status === "running" || job.status === "queued") && !secure ? (
