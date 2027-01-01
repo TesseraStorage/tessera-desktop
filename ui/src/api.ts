@@ -848,14 +848,14 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       }
       return undefined as T;
     case "app_info":
-      return { version: "1.1.5", updates: !appStore } as T;
+      return { version: "1.1.6", updates: !appStore } as T;
     case "check_update":
       if (updateFailed) throw new Error("Couldn't check for updates right now. Try again later.");
-      if (appStore) return { enabled: false, current: "1.1.5", latest: "", available: false } as T;
+      if (appStore) return { enabled: false, current: "1.1.6", latest: "", available: false } as T;
       if (fakeLatest) {
-        return { enabled: true, current: "1.1.5", latest: fakeLatest, available: fakeLatest !== "1.1.5" } as T;
+        return { enabled: true, current: "1.1.6", latest: fakeLatest, available: fakeLatest !== "1.1.6" } as T;
       }
-      return { enabled: true, current: "1.1.5", latest: "1.1.5", available: false } as T;
+      return { enabled: true, current: "1.1.6", latest: "1.1.6", available: false } as T;
     default:
       return undefined as T;
   }
