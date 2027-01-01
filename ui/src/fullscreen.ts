@@ -76,13 +76,13 @@ export async function holdWindowFullscreen(deps: FullscreenDeps = live): Promise
 
 /** Close the viewer. Esc and the close button stop there; they do not shrink the window. */
 export async function dismissViewer(close: () => void, deps: FullscreenDeps = live): Promise<void> {
+  close();
   await holdWindowFullscreen(deps);
   try {
     if (deps.fullscreenElement()) await deps.exitFullscreen();
   } catch (error) {
     deps.log("Couldn't leave full screen.", error);
   }
-  close();
 }
 
 /** Leave element fullscreen and return the app window to its previous size. */

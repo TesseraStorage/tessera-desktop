@@ -95,7 +95,7 @@ test("a download shows in transfers and an update prompt opens", async ({ page }
     sessionStorage.setItem("tessera-e2e-download", "1");
   });
   await signIn(page);
-  await expect(page.getByText("Downloading")).toBeVisible();
+  await expect(page.locator(".queue .job").getByText("Downloading", { exact: true })).toBeVisible();
   await expect(page.locator(".queue").getByText("harbor.mp4")).toBeVisible();
   await expect(page.getByText("Download · Sending")).toHaveCount(0);
   await page.screenshot({ path: `${shots}/download.png` });

@@ -33,6 +33,7 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
   const [prefix, setPrefix] = useState(currentFolder);
   const [roots, setRoots] = useState<FolderNode[]>([]);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const hasFolders = roots.length > 0;
 
   useEffect(() => watchFolder(() => {
     const next = currentFolder();
@@ -172,17 +173,19 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
         onDragLeave={(event) => leftRow(event, "")}
         onDrop={(event) => onDrop(event, "")}
       >
-        <span className="tree-chevron">
-          <button
-            type="button"
-            className="tree-disclosure"
-            aria-expanded={open}
-            aria-label={open ? "Hide folders" : "Show folders"}
-            onClick={() => setOpen((value) => !value)}
-          >
-            <ChevronRight size={12} strokeWidth={2.5} />
-          </button>
-        </span>
+        {hasFolders ? (
+          <span className="tree-chevron">
+            <button
+              type="button"
+              className="tree-disclosure"
+              aria-expanded={open}
+              aria-label={open ? "Hide folders" : "Show folders"}
+              onClick={() => setOpen((value) => !value)}
+            >
+              <ChevronRight size={12} strokeWidth={2.5} />
+            </button>
+          </span>
+        ) : null}
         <button
           type="button"
           className="nav-item tree-item"
@@ -192,7 +195,7 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
           <FolderGlyph /> <span className="tree-name">Files</span>
         </button>
       </div>
-      {open && (
+      {hasFolders && open && (
         <div
           className="folder-tree"
           role="tree"

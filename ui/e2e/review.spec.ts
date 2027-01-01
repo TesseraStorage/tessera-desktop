@@ -434,13 +434,13 @@ test("upload control is one piece, and a finished transfer stays off the selecti
     await page.evaluate(() => {
       (window as unknown as { __tesseraArmFinish?: () => void }).__tesseraArmFinish?.();
     });
-    await expect(page.getByText("Upload · Sending")).toBeVisible();
+    await expect(page.locator(".queue .job").getByText("Uploading", { exact: true })).toBeVisible();
     await page.evaluate(() => {
       (window as unknown as { __tesseraMarkFinished?: () => void }).__tesseraMarkFinished?.();
     });
     const notice = page.locator(".toast");
     await expect(notice).toContainText("Transfer finished");
-    await expect(page.locator(".queue")).toContainText("2.0 MB / 2.0 MB");
+    await expect(page.locator(".queue")).toContainText("2.0 MB of 2.0 MB");
     const filled = await page.locator(".queue .bar i").evaluate((node) => {
       const bar = node.parentElement?.getBoundingClientRect().width ?? 0;
       return bar > 0 && node.getBoundingClientRect().width >= bar - 1;
