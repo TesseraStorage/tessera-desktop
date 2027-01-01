@@ -185,7 +185,9 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
               <ChevronRight size={12} strokeWidth={2.5} />
             </button>
           </span>
-        ) : null}
+        ) : (
+          <span className="tree-chevron" aria-hidden="true" />
+        )}
         <button
           type="button"
           className="nav-item tree-item"
