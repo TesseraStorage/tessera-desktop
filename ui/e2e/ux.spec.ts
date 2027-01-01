@@ -69,9 +69,10 @@ test("the video player has no side panel and closing leaves fullscreen", async (
   await expect(dialog.locator(".player-side")).toHaveCount(0);
   await page.screenshot({ path: `${shots}/player.png` });
   await dialog.getByRole("button", { name: "Full screen" }).click({ force: true });
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement?.classList.contains("player") ?? false)).toBe(true);
   const close = dialog.getByRole("button", { name: "Close", exact: true });
   await expect(close).toBeVisible();
-  await close.click({ force: true });
+  await close.click();
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => document.fullscreenElement)).toBeNull();
   await page.screenshot({ path: `${shots}/after-close.png` });
