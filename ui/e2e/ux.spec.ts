@@ -147,7 +147,7 @@ test("a finished upload keeps its map until the row is dismissed", async ({ page
   });
   const row = page.locator(".job", { hasText: "report.pdf" });
   await expect(row).toBeVisible();
-  await expect(row.getByText("Upload · Done")).toBeVisible();
+  await expect(row.getByText("Done")).toBeVisible();
   await row.getByRole("button", { name: "Where it's going" }).click();
   await expect(page.getByRole("dialog", { name: "Where it's going" }).locator(".pin")).toHaveCount(1);
 });

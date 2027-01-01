@@ -894,24 +894,24 @@ export function FilesScreen({ account, settings, onSettings, onNotice, onAccount
       const selection = pane.querySelector<HTMLElement>(".selection-bar");
       if (selection) selection.style.bottom = "8px";
       if (banner) {
-        const bannerBottom = selection ? paneBottom - selection.getBoundingClientRect().top + 6 : 8;
+        const bannerBottom = selection ? paneBottom - selection.getBoundingClientRect().top + 6 : 16;
         banner.style.bottom = `${Math.ceil(bannerBottom)}px`;
       }
       if (queue) {
-        let bottom = 8;
+        let bottom = 16;
         if (selection) bottom = Math.max(bottom, paneBottom - selection.getBoundingClientRect().top + 6);
         if (banner) bottom = Math.max(bottom, paneBottom - banner.getBoundingClientRect().top + 6);
         queue.style.bottom = `${Math.ceil(bottom)}px`;
         const expanded = queue.querySelector(".collapse")?.getAttribute("aria-expanded") === "true";
         if (!expanded) {
-          queue.style.maxHeight = "40px";
+          queue.style.maxHeight = "";
         } else {
           const first = content.querySelector<HTMLElement>(".tile, .list-row");
-          const ceiling = first ? first.getBoundingClientRect().bottom + 8 : pane.getBoundingClientRect().top + 8;
+          const ceiling = first ? first.getBoundingClientRect().bottom + 8 : pane.getBoundingClientRect().top + 16;
           const available = Math.floor(paneBottom - bottom - ceiling);
           const explicit = queue.dataset.userExpanded === "true";
           const floor = explicit ? 148 : 80;
-          const room = Math.max(floor, pane.clientHeight - bottom - 8);
+          const room = Math.max(floor, pane.clientHeight - bottom - 16);
           queue.style.maxHeight = `${Math.min(Math.max(floor, available), room)}px`;
         }
       }

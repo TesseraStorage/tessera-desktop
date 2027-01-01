@@ -12,6 +12,12 @@ import {
 } from "../drag";
 import { ancestorFolders, buildFolderTree, type FolderNode } from "../folders";
 import { readDropFolder } from "../drop";
+import {
+  readFilesTreeExpanded,
+  readFilesTreeOpen,
+  saveFilesTreeExpanded,
+  saveFilesTreeOpen,
+} from "../filesTreePrefs";
 import { currentFolder, openFolder, watchFolder, watchLibrary } from "../library";
 import { FolderGlyph } from "./FolderGlyph";
 
@@ -27,22 +33,37 @@ function acceptsDrop(dest: string): boolean {
   return pathsToMove(draggedPaths(), dest).length > 0;
 }
 
+function initialOpen(): boolean {
+  const saved = readFilesTreeOpen();
+  if (saved !== null) return saved;
+  if (currentFolder()) return true;
+  return readFilesTreeOpen() === true;
+}
+
 export function FolderTree({ view, onView }: { view: View; onView: (next: View) => void }) {
-  const [open, setOpen] = useState(true);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(ancestorFolders(currentFolder())));
+  const [open, setOpen] = useState(initialOpen);
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set([...readFilesTreeExpanded(), ...ancestorFolders(currentFolder())]),
+  );
   const [prefix, setPrefix] = useState(currentFolder);
   const [roots, setRoots] = useState<FolderNode[]>([]);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const hasFolders = roots.length > 0;
 
   useEffect(() => watchFolder(() => {
     const next = currentFolder();
     setPrefix(next);
     if (next) setOpen(true);
+    else {
+      const saved = readFilesTreeOpen();
+      setOpen(saved === true);
+    }
     setExpanded((current) => {
       const extra = ancestorFolders(next);
       if (extra.every((path) => current.has(path))) return current;
       const merged = new Set(current);
       for (const path of extra) merged.add(path);
+      saveFilesTreeExpanded(merged);
       return merged;
     });
   }), []);
@@ -77,11 +98,20 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
     onView("files");
   }
 
+  function toggleTree() {
+    setOpen((value) => {
+      const next = !value;
+      saveFilesTreeOpen(next);
+      return next;
+    });
+  }
+
   function toggle(path: string) {
     setExpanded((current) => {
       const next = new Set(current);
       if (next.has(path)) next.delete(path);
       else next.add(path);
+      saveFilesTreeExpanded(next);
       return next;
     });
   }
@@ -166,33 +196,33 @@ export function FolderTree({ view, onView }: { view: View; onView: (next: View) 
     <>
       <div
         className={`tree-row nav-files${atRoot ? " current" : ""}${dropTarget === "" ? " drop-target" : ""}`}
-        style={{ paddingLeft: 0 }}
         data-drop-folder=""
         onDragOver={(event) => onDragOver(event, "")}
         onDragLeave={(event) => leftRow(event, "")}
         onDrop={(event) => onDrop(event, "")}
       >
-        <span className="tree-chevron">
-          <button
-            type="button"
-            className="tree-disclosure"
-            aria-expanded={open}
-            aria-label={open ? "Hide folders" : "Show folders"}
-            onClick={() => setOpen((value) => !value)}
-          >
-            <ChevronRight size={12} strokeWidth={2.5} />
-          </button>
-        </span>
         <button
           type="button"
           className="nav-item tree-item"
           aria-current={atRoot ? "page" : undefined}
           onClick={() => showFolder("")}
         >
-          <FolderGlyph /> <span className="tree-name">Files</span>
+          <FolderGlyph />
+          <span className="tree-name">Files</span>
         </button>
+        {hasFolders ? (
+          <button
+            type="button"
+            className="tree-disclosure"
+            aria-expanded={open}
+            aria-label={open ? "Hide folders" : "Show folders"}
+            onClick={toggleTree}
+          >
+            <ChevronRight size={12} strokeWidth={2.5} />
+          </button>
+        ) : null}
       </div>
-      {open && (
+      {hasFolders && open && (
         <div
           className="folder-tree"
           role="tree"

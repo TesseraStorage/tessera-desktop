@@ -1,13 +1,12 @@
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
-import { ChevronDown, Globe, X } from "lucide-react";
+import { ChevronDown, MapPin, Pause, Play, RotateCcw, X } from "lucide-react";
 import { invoke } from "../api";
 import { holdWindowFullscreen } from "../fullscreen";
 import { Overlay } from "./Overlay";
 import { Tip } from "./Tip";
-import { formatBytes } from "../format";
 import { homePoint, type HomePoint } from "../here";
 import { plainTransferError } from "../moveCopy";
-import { transferStatus } from "../transferStatus";
+import { transferProgress, transferStatus, transferSummary } from "../transferStatus";
 import { visibleTransfers } from "../transfers";
 import { transferFileName, transferFolderLabel } from "../transferPlace";
 import { WorldMap, type MapPlace } from "./WorldMap";
@@ -54,6 +53,8 @@ export function Queue({
   const visible = visibleTransfers(jobs);
   const mapped = visible.find((job) => job.id === mapId) ?? null;
   const mappedFinished = mapped ? finished(mapped) : false;
+  const summary = transferSummary(visible);
+  const canClear = visible.some(finished);
 
   useEffect(() => {
     if (mapId && !jobs.some((job) => job.id === mapId)) setMapId(null);
@@ -131,47 +132,83 @@ export function Queue({
         })}>
           <ChevronDown size={14} style={{ transform: open ? "none" : "rotate(-90deg)" }} /> Transfers
         </button>
-        <span>{visible.length}</span>
-        <button className="btn" onClick={() => onAction("", "clear")}>Clear finished</button>
+        <span className="queue-count">{visible.length}</span>
+        {summary ? <span className="queue-summary">{summary}</span> : null}
+        {canClear ? <button type="button" className="queue-clear" onClick={() => onAction("", "clear")}>Clear finished</button> : null}
       </header>
-      {open && visible.map((job) => {
-        const pct = job.bytes_total > 0 ? Math.min(100, (job.bytes_done / job.bytes_total) * 100) : 0;
-        const secure = finishing(job);
-        const bar = job.status === "done" || secure ? 100 : pct;
-        const upload = job.direction === "upload";
-        const syncRow = job.id.startsWith("sync-");
-        return (
-          <div className="job" key={job.id}>
-            <div className="job-main">
-              <strong title={transferFileName(job.remote_path)}>{transferFileName(job.remote_path)}</strong>
-              <div className="meta">
-                <span className="job-folder">{transferFolderLabel(job.remote_path)}</span>
-                {" · "}
-                <span className={`pill ${secure ? "finishing" : job.status}`}>{transferStatus(job)}</span>
-                {extraError(job)}
-                {" · "}
-                {secure ? `${formatBytes(job.bytes_done)} sent` : `${formatBytes(job.bytes_done)} / ${formatBytes(job.bytes_total)}`}
+      {open && (
+        <div className="queue-list">
+          {visible.map((job) => {
+            const pct = job.bytes_total > 0 ? Math.min(100, (job.bytes_done / job.bytes_total) * 100) : 0;
+            const secure = finishing(job);
+            const bar = job.status === "done" || secure ? 100 : pct;
+            const upload = job.direction === "upload";
+            const syncRow = job.id.startsWith("sync-");
+            const folder = transferFolderLabel(job.remote_path);
+            const name = transferFileName(job.remote_path);
+            return (
+              <div className="job" key={job.id}>
+                <div className="job-main">
+                  <strong title={job.remote_path}>{name}</strong>
+                  <div className="job-progress">
+                    {folder !== "Files" ? <span className="job-folder">{folder}</span> : null}
+                    {folder !== "Files" ? " · " : null}
+                    <span>{transferStatus(job)}</span>
+                    {extraError(job)}
+                    {" · "}
+                    <span className="job-size">{transferProgress(job)}</span>
+                  </div>
+                  {job.status !== "cancelled" && <div className="bar"><i style={{ width: `${bar}%` }} /></div>}
+                </div>
+                <div className="job-actions">
+                  {!syncRow && (job.status === "running" || job.status === "queued") && !secure ? (
+                    <Tip text="Pause">
+                      <button type="button" className="icon-btn" aria-label="Pause" onClick={() => onAction(job.id, "pause")}>
+                        <Pause size={14} />
+                      </button>
+                    </Tip>
+                  ) : null}
+                  {!syncRow && job.status === "paused" ? (
+                    <Tip text="Resume">
+                      <button type="button" className="icon-btn" aria-label="Resume" onClick={() => onAction(job.id, "resume")}>
+                        <Play size={14} />
+                      </button>
+                    </Tip>
+                  ) : null}
+                  {!syncRow && finished(job) && job.status !== "done" ? (
+                    <Tip text="Retry">
+                      <button type="button" className="icon-btn" aria-label="Retry" onClick={() => onAction(job.id, "retry")}>
+                        <RotateCcw size={14} />
+                      </button>
+                    </Tip>
+                  ) : null}
+                  {upload ? (
+                    <Tip text="Where it's going">
+                      <button type="button" className="icon-btn" aria-label="Where it's going" onClick={() => setMapId(job.id)}>
+                        <MapPin size={14} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    </Tip>
+                  ) : null}
+                  {!syncRow && !finished(job) ? (
+                    <Tip text="Cancel">
+                      <button type="button" className="icon-btn" aria-label="Cancel" onClick={() => onAction(job.id, "cancel")}>
+                        <X size={14} />
+                      </button>
+                    </Tip>
+                  ) : null}
+                  {finished(job) ? (
+                    <Tip text="Dismiss">
+                      <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => onAction(job.id, "dismiss")}>
+                        <X size={14} />
+                      </button>
+                    </Tip>
+                  ) : null}
+                </div>
               </div>
-              {job.status !== "cancelled" && <div className="bar"><i style={{ width: `${bar}%` }} /></div>}
-            </div>
-            <span />
-            <div className="row">
-              {!syncRow && (job.status === "running" || job.status === "queued") && !secure ? <button className="btn" onClick={() => onAction(job.id, "pause")}>Pause</button> : null}
-              {!syncRow && job.status === "paused" ? <button className="btn" onClick={() => onAction(job.id, "resume")}>Resume</button> : null}
-              {!syncRow && finished(job) && job.status !== "done" ? <button className="btn" onClick={() => onAction(job.id, "retry")}>Retry</button> : null}
-              {upload ? (
-                <Tip text="Where it's going">
-                <button className="btn square" aria-label="Where it's going" onClick={() => setMapId(job.id)}>
-                  <Globe size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-                </Tip>
-              ) : null}
-              {!syncRow && !finished(job) ? <Tip text="Cancel"><button className="btn square" aria-label="Cancel" onClick={() => onAction(job.id, "cancel")}><X size={14} /></button></Tip> : null}
-              {finished(job) ? <button className="btn" onClick={() => onAction(job.id, "dismiss")}>Dismiss</button> : null}
-            </div>
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      )}
       {mapped && (
         <Overlay label="Where it's going" onClose={() => setMapId(null)}>
           <div className="prompt map-card">

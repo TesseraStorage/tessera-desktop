@@ -8,6 +8,8 @@ const e2e = import.meta.env.VITE_E2E === "1";
 let showSecure = false;
 let showUploads = false;
 let showFolder = false;
+let showLargeUpload = false;
+let freshAccount = false;
 let manyCount = 0;
 let funded = false;
 let savedSettings: Settings = { theme: "light", thumbnails: "remote", parallel: 3, details: true, keep_running: false, start_at_login: false };
@@ -186,6 +188,8 @@ if (e2e && typeof sessionStorage !== "undefined") {
   appStore = sessionStorage.getItem("tessera-e2e-app-store") === "1";
   fakeLatest = sessionStorage.getItem("tessera-e2e-latest") ?? "";
   showDownload = sessionStorage.getItem("tessera-e2e-download") === "1";
+  freshAccount = sessionStorage.getItem("tessera-e2e-fresh") === "1";
+  showLargeUpload = sessionStorage.getItem("tessera-e2e-large-upload") === "1";
   updateFailed = sessionStorage.getItem("tessera-e2e-update-error") === "1";
   refreshDelayMs = Number(sessionStorage.getItem("tessera-e2e-refresh-delay") ?? "0") || 0;
 }
@@ -242,6 +246,7 @@ let catalog: Entry[] | null = null;
 let removed: Entry[] = [];
 
 function library(): Entry[] {
+  if (freshAccount) return [];
   if (!catalog) catalog = staticCatalog();
   return catalog;
 }
@@ -462,6 +467,17 @@ const mock: Invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Pr
       showSecure = true;
       return undefined as T;
     case "transfers":
+      if (freshAccount) return [] as T;
+      if (showLargeUpload) {
+        return [{
+          id: "big-1",
+          direction: "upload" as const,
+          remote_path: "opus-archive.zip",
+          bytes_done: 80 * 1024 * 1024,
+          bytes_total: Math.round(6.8 * 1024 * 1024 * 1024),
+          status: "running" as const,
+        }] as T;
+      }
       if (showDownload) {
         return [{
           id: "down-1",
@@ -761,6 +777,8 @@ if (e2e && typeof window !== "undefined") {
     __tesseraShowUploads?: () => void;
     __tesseraShowDone?: () => void;
     __tesseraShowFolder?: () => void;
+    __tesseraShowLargeUpload?: () => void;
+    __tesseraFresh?: () => void;
     __tesseraMany?: (count: number) => void;
     __tesseraFunded?: () => void;
     __tesseraOptimizeScene?: (scene: OptimizeScene) => void;
@@ -846,6 +864,13 @@ if (e2e && typeof window !== "undefined") {
   };
   hook.__tesseraShowFolder = () => {
     showFolder = true;
+  };
+  hook.__tesseraShowLargeUpload = () => {
+    showLargeUpload = true;
+  };
+  hook.__tesseraFresh = () => {
+    freshAccount = true;
+    catalog = [];
   };
   hook.__tesseraMany = (count: number) => {
     manyCount = count;
